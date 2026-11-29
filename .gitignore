@@ -8,3 +8,4 @@ seen_users.json
 friends.json
 data/
 *.tmp
+.claude/
