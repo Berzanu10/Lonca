@@ -1449,6 +1449,7 @@ socket.on('global-users', (usersObj) => {
         const li = document.createElement('li');
         li.style.cssText = `opacity:${u.isOnline ? '1' : '0.45'}; display:flex; align-items:center; justify-content:space-between; padding:3px 4px; border-radius:4px; gap:4px;`;
         li.style.transition = 'background 0.1s';
+        if (u.legacy) li.title = 'Eski sürümden kalan üye — yeni sürüme henüz giriş yapmadı';
         li.addEventListener('mouseenter', () => { if (!u.isOnline) li.style.background = 'rgba(255,255,255,0.03)'; else li.style.background = 'rgba(255,255,255,0.05)'; });
         li.addEventListener('mouseleave', () => { li.style.background = 'transparent'; });
 
@@ -3673,9 +3674,14 @@ function updateServerUsersList(server) {
     if (!listEl) return;
     listEl.innerHTML = '';
 
+    // Eski sürümden kalan (henüz giriş yapmamış) üyeler de bu sunucuya aitse listelensin
+    const memberIds = [
+        ...(server.members || []),
+        ...Object.values(allUsersList).filter(u => u.legacy && (u.legacyServers || []).includes(server.id)).map(u => u.userId)
+    ];
     const uniqueUsers = (typeof dedupeUsersMap === 'function'
-        ? dedupeUsersMap(allUsersList, server.members || [])
-        : Object.values(allUsersList).filter(u => server.members.includes(u.userId))
+        ? dedupeUsersMap(allUsersList, memberIds)
+        : Object.values(allUsersList).filter(u => memberIds.includes(u.userId))
     ).sort((uA, uB) => {
         if (uA.isOnline && !uB.isOnline) return -1;
         if (!uA.isOnline && uB.isOnline) return 1;
@@ -3711,6 +3717,7 @@ function updateServerUsersList(server) {
         const li = document.createElement('li');
         li.style.cssText = `opacity:${u.isOnline ? '1' : '0.45'}; display:flex; align-items:center; justify-content:space-between; padding:3px 4px; border-radius:4px; gap:4px;`;
         li.style.transition = 'background 0.1s';
+        if (u.legacy) li.title = 'Eski sürümden kalan üye — yeni sürüme henüz giriş yapmadı';
         li.addEventListener('mouseenter', () => { if (!u.isOnline) li.style.background = 'rgba(255,255,255,0.03)'; else li.style.background = 'rgba(255,255,255,0.05)'; });
         li.addEventListener('mouseleave', () => { li.style.background = 'transparent'; });
 
