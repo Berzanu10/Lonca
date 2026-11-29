@@ -1,7 +1,7 @@
 # Lonca
 
 Arkadaşlar için tarayıcıdan çalışan sesli sohbet, yazışma ve ekran yayını uygulaması.
-Tamamen ücretsiz altyapıyla çalışır: **Render (ücretsiz)** + **MongoDB Atlas (ücretsiz)** + **Cloudflare TURN (ücretsiz kota)**.
+Tamamen ücretsiz altyapıyla çalışır: **Render (ücretsiz)** + **MongoDB Atlas (ücretsiz)** + **ExpressTURN (ücretsiz, kartsız)**.
 
 ## Nasıl çalışır
 
@@ -27,8 +27,9 @@ Render → servis → **Environment** kısmına eklenir. `.env` dosyası repoya 
 | `MONGODB_URI` | **Evet** | Atlas bağlantı adresi. Yoksa hesaplar her yeniden başlatmada silinir. |
 | `JWT_SECRET` | **Evet** | Uzun, rastgele bir metin. Yoksa her yeniden başlatmada herkes oturumdan düşer. |
 | `GOOGLE_CLIENT_ID` | Evet | Google ile giriş için. |
-| `CLOUDFLARE_TURN_KEY_ID` | Önerilir | Cloudflare TURN anahtar kimliği (aşağıya bak). |
-| `CLOUDFLARE_TURN_API_TOKEN` | Önerilir | Cloudflare TURN API belirteci. |
+| `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` | Önerilir | Kartsız ücretsiz TURN (ExpressTURN). `TURN_URLS` = panelde yazan `sunucu:port`. |
+| `CLOUDFLARE_TURN_KEY_ID` | Hayır | Cloudflare TURN anahtar kimliği (aşağıya bak). |
+| `CLOUDFLARE_TURN_API_TOKEN` | Hayır | Cloudflare TURN API belirteci. |
 | `ADMIN_EMAILS` | Hayır | Yönetici e-postaları, virgülle. Varsayılan: sahibin e-postası. |
 | `SMTP_USER`, `SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT` | Hayır | Şifre sıfırlama e-postası için (ör. Gmail uygulama şifresi). Yoksa sıfırlama kapalıdır. |
 | `KEEPALIVE` | Hayır | `false` yapılırsa sunucu kendini uyanık tutmaz. |
@@ -39,17 +40,17 @@ Render → servis → **Environment** kısmına eklenir. `.env` dosyası repoya 
 node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
 ```
 
-## Ücretsiz TURN (Cloudflare)
+## Ücretsiz TURN (ExpressTURN, kart gerekmez)
 
-1. <https://dash.cloudflare.com> → ücretsiz hesap aç.
-2. **Realtime → TURN Server** → **Create** ile bir TURN anahtarı oluştur.
-3. Verilen **Turn Token ID** → `CLOUDFLARE_TURN_KEY_ID`, **API Token** → `CLOUDFLARE_TURN_API_TOKEN` olarak Render'a ekle.
+1. <https://www.expressturn.com> → **Sign Up** ile ücretsiz hesap aç (ayda 1 TB, kart istemez).
+2. Panelde gösterilen bilgileri Render > Environment kısmına ekle:
+   - `TURN_URLS` → sunucu adresi, panelde yazdığı gibi (ör. `relay1.expressturn.com:3478`)
+   - `TURN_USERNAME` → kullanıcı adı
+   - `TURN_CREDENTIAL` → şifre
+3. Sunucu açılış kaydında `TURN: static` yazıyorsa çalışıyordur.
 
-Aylık 1000 GB ücretsizdir; sesli sohbet bunun çok küçük bir kısmını kullanır.
-Sunucu açılış kaydında `TURN: cloudflare` yazıyorsa çalışıyordur.
-
-Alternatif: Metered (`METERED_DOMAIN` + `METERED_API_KEY`) veya kendi TURN sunucun
-(`TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL`).
+Alternatifler: Cloudflare Realtime TURN (`CLOUDFLARE_TURN_KEY_ID` + `CLOUDFLARE_TURN_API_TOKEN`,
+ayda 1000 GB ücretsiz ama kart ister) veya Metered (`METERED_DOMAIN` + `METERED_API_KEY`).
 
 ## Render'ın uyuması
 
