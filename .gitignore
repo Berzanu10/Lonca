@@ -6,3 +6,5 @@ messages.json
 deleted_messages.json
 seen_users.json
 friends.json
+data/
+*.tmp
