@@ -219,7 +219,9 @@
         const textWrapper = document.createElement('div');
         textWrapper.className = 'message-text-wrapper';
         if (isSystem) {
-            textWrapper.innerHTML = '<span>' + (msg || '') + '</span>';
+            const sysSpan = document.createElement('span');
+            sysSpan.textContent = msg || '';
+            textWrapper.appendChild(sysSpan);
         } else {
             const strong = document.createElement('strong');
             strong.textContent = sender + ':';
@@ -664,16 +666,21 @@
         stage.style.display = 'block';
         stage.classList.toggle('minimized', !!streamStageMinimized);
         if (title) title.textContent = username + ' yayın yapıyor';
-        video.srcObject = stream;
-        video.muted = false;
+        if (video.srcObject !== stream) video.srcObject = stream;
+        // Kendi yayınımızın sesini kendimize çalma (yankı olur)
+        video.muted = peerId === myUserId || (typeof isDeafened !== 'undefined' && isDeafened);
         video.volume = streamAudioVolume;
         video.play().catch(() => {});
         if (empty) empty.style.display = 'none';
     };
 
     window.openStreamStage = function openStreamStage(peerId, username, stream) {
-        const source = stream || screenShareStreams[peerId] || (peerId === myPeerId ? localScreenStream : null);
-        if (source) {
+        if (peerId !== myUserId && window.voice) {
+            const flowing = window.voice.watch(peerId);
+            if (flowing) screenShareStreams[peerId] = flowing;
+        }
+        const source = stream || (peerId === myUserId ? localScreenStream : screenShareStreams[peerId]);
+        if (source && (peerId === myUserId || source.getVideoTracks().some(t => !t.muted))) {
             attachStreamToStage(peerId, username, source);
             return;
         }
@@ -684,16 +691,15 @@
         if (title) title.textContent = (username || 'Kullanıcı') + ' yayınına bağlanılıyor…';
         if (empty) { empty.style.display = 'block'; empty.textContent = 'Yayın akışına bağlanılıyor…'; }
         if (video) video.srcObject = null;
-        socket.emit('request-screen-share-stream', { targetPeerId: peerId, requesterPeerId: myPeerId });
         setTimeout(() => {
-            if (screenShareStreams[peerId]) attachStreamToStage(peerId, username, screenShareStreams[peerId]);
-            else if (empty && activeStreamPeerId === peerId) empty.textContent = 'Yayın akışı alınamadı.';
-        }, 3500);
+            if (activeStreamPeerId !== peerId || !empty || empty.style.display === 'none') return;
+            empty.textContent = 'Yayına bağlanılamadı. Kapatıp tekrar izlemeyi dene.';
+        }, 10000);
     };
 
     window.ensureStreamStageForPeer = function ensureStreamStageForPeer(peerId, username) {
         if (activeStreamPeerId === peerId && document.getElementById('stream-stage') && document.getElementById('stream-stage').style.display === 'block') {
-            const src = screenShareStreams[peerId] || (peerId === myPeerId ? localScreenStream : null);
+            const src = peerId === myUserId ? localScreenStream : screenShareStreams[peerId];
             if (src) attachStreamToStage(peerId, username, src);
             return;
         }
@@ -701,6 +707,7 @@
     };
 
     window.clearStreamStageIfPeer = function clearStreamStageIfPeer(peerId) {
+        if (window.voice) window.voice.watching.delete(peerId);
         if (activeStreamPeerId !== peerId) return;
         const { stage, video, empty, title } = getStageEls();
         if (video) video.srcObject = null;
@@ -717,25 +724,34 @@
         const toast = document.getElementById('stream-toast');
         if (!toast) return;
         toast.style.display = 'flex';
-        toast.innerHTML = '<span><strong>' + (username || 'Biri') + '</strong> yayın açtı</span><button type="button" id="stream-toast-watch">İzle</button>';
-        const btn = document.getElementById('stream-toast-watch');
-        if (btn) btn.onclick = () => {
+        toast.innerHTML = '';
+        const label = document.createElement('span');
+        const strong = document.createElement('strong');
+        strong.textContent = username || 'Biri';
+        label.appendChild(strong);
+        label.appendChild(document.createTextNode(' yayın açtı'));
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = 'stream-toast-watch';
+        btn.textContent = 'İzle';
+        btn.onclick = () => {
             toast.style.display = 'none';
             openStreamStage(peerId, username);
         };
+        toast.appendChild(label);
+        toast.appendChild(btn);
         setTimeout(() => { if (toast.style.display === 'flex') toast.style.display = 'none'; }, 8000);
     }
 
-    socket.on('stream-started', ({ peerId, username, roomId }) => {
-        if (!currentVoiceRoom || currentVoiceRoom !== roomId) return;
-        showStreamToast(peerId, username || 'Biri');
-        if (peerId !== myPeerId) {
-            socket.emit('request-screen-share-stream', { targetPeerId: peerId, requesterPeerId: myPeerId });
-        }
+    // Yayın yalnızca "İzle" denince akmaya başlar (yükleme hızı boşa harcanmaz)
+    socket.on('stream-started', ({ userId, peerId, username, roomId }) => {
+        const id = userId || peerId;
+        if (!currentVoiceRoom || currentVoiceRoom !== roomId || id === myUserId) return;
+        showStreamToast(id, username || 'Biri');
     });
 
-    socket.on('stream-stopped', ({ peerId }) => {
-        clearStreamStageIfPeer(peerId);
+    socket.on('stream-stopped', ({ userId, peerId }) => {
+        clearStreamStageIfPeer(userId || peerId);
         const toast = document.getElementById('stream-toast');
         if (toast) toast.style.display = 'none';
     });
@@ -800,6 +816,7 @@
         });
         const closeBtn = document.getElementById('stream-close-stage-btn');
         if (closeBtn) closeBtn.addEventListener('click', () => {
+            if (activeStreamPeerId && activeStreamPeerId !== myUserId && window.voice) window.voice.unwatch(activeStreamPeerId);
             const { stage, video } = getStageEls();
             if (video) video.srcObject = null;
             if (stage) stage.style.display = 'none';
@@ -835,12 +852,12 @@
         const icon = document.getElementById('voice-signal-icon');
         if (!label || !currentVoiceRoom) return;
 
-        const peerIds = Object.keys(voiceCalls || {});
-        if (!peerIds.length) {
-            label.textContent = 'Kimse yok / bekleniyor';
+        const stats = window.voice ? await window.voice.getStats() : [];
+        if (!stats.length) {
+            label.textContent = 'Kanalda yalnızsın';
             label.className = 'status-quality ok';
             if (title) { title.textContent = 'Sese Bağlandı'; title.className = 'status-title'; }
-            if (icon) icon.setAttribute('fill', '#faa61a');
+            if (icon) icon.setAttribute('fill', '#43b581');
             return;
         }
 
@@ -848,27 +865,22 @@
         let worstLoss = 0;
         let connected = 0;
         let failed = 0;
-
-        for (const pid of peerIds) {
-            const call = voiceCalls[pid];
-            const pc = call && call.peerConnection;
-            if (!pc) { failed++; continue; }
-            const state = pc.connectionState || pc.iceConnectionState;
-            if (state === 'failed' || state === 'disconnected' || state === 'closed') { failed++; continue; }
-            if (state === 'connected' || state === 'completed') connected++;
-            try {
-                const stats = await pc.getStats();
-                stats.forEach(report => {
-                    if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.currentRoundTripTime != null) {
-                        bestRtt = Math.min(bestRtt, report.currentRoundTripTime * 1000);
-                    }
-                    if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-                        const lost = report.packetsLost || 0;
-                        const received = report.packetsReceived || 0;
-                        if (received + lost > 0) worstLoss = Math.max(worstLoss, lost / (received + lost));
-                    }
-                });
-            } catch (e) {}
+        let connecting = 0;
+        let relayed = 0;
+        for (const st of stats) {
+            if (st.state === 'connected' || st.state === 'completed') connected++;
+            else if (st.state === 'failed' || st.state === 'disconnected' || st.state === 'closed') failed++;
+            else connecting++;
+            if (st.rtt != null) bestRtt = Math.min(bestRtt, st.rtt);
+            worstLoss = Math.max(worstLoss, st.loss || 0);
+            if (st.relay) relayed++;
+        }
+        if (connecting && !connected && !failed) {
+            label.textContent = 'Bağlanıyor…';
+            label.className = 'status-quality ok';
+            if (title) { title.textContent = 'Sese bağlanılıyor'; title.className = 'status-title ok'; }
+            if (icon) icon.setAttribute('fill', '#faa61a');
+            return;
         }
 
         const rtt = isFinite(bestRtt) ? Math.round(bestRtt) : null;
@@ -877,6 +889,9 @@
         if (failed > 0 && connected === 0) {
             level = 'bad';
             text = 'Kopuk — yeniden bağlanılıyor';
+        } else if (failed > 0) {
+            level = 'bad';
+            text = failed + ' kişiyle bağlantı sorunlu — onarılıyor';
         } else if ((rtt != null && rtt > 180) || worstLoss > 0.08 || failed > 0) {
             level = 'bad';
             text = 'Zayıf' + (rtt != null ? ' · ' + rtt + ' ms' : '') + (worstLoss > 0 ? ' · kayıp %' + Math.round(worstLoss * 100) : '');
@@ -887,7 +902,9 @@
             text = 'İyi' + (rtt != null ? ' · ' + rtt + ' ms' : '');
         }
 
+        if (relayed) text += ' · aktarma';
         label.textContent = text;
+        label.title = relayed ? 'Bazı kişilere doğrudan bağlanılamadı; ses TURN sunucusu üzerinden aktarılıyor.' : '';
         label.className = 'status-quality ' + level;
         if (title) {
             title.textContent = level === 'bad' ? 'Bağlantı sorunlu' : 'Sese Bağlandı';

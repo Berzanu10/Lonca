@@ -1,72 +1,58 @@
-const socket = io('/');
+// Oturum belirteci el sıkışmada gönderilir (HttpOnly çerez de ayrıca gider)
+const socket = io('/', {
+    auth: (cb) => cb({ token: localStorage.getItem('sessionToken') || '' }),
+    reconnectionDelayMax: 4000
+});
+
+// Eski tek-sunucu kanal adlarını yeni kanal kimliğine çevir
+const LEGACY_TEXT_ROOMS = ['genel', 'oyun', 'muzik', 'koordinatlar'];
+function canonicalTextRoom(room) {
+    return LEGACY_TEXT_ROOMS.includes(room) ? 'serverChannel_server_default_' + room : room;
+}
 
 socket.on('connect', () => {
-    if (myPeerId && myUsername) {
-        socket.emit('register', myPeerId, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
+    if (isAuthenticated || myUsername) {
+        socket.emit('register', myPeerId || null, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
     }
-    const savedRoom = localStorage.getItem('lastActiveTextRoom') || currentTextRoom;
+    const savedRoom = currentTextRoom || localStorage.getItem('lastActiveTextRoom');
     if (savedRoom && socket.connected) {
         socket.emit('join-text-room', savedRoom);
     }
-    // Ses odasındayken bağlantı koptuysa yeniden odaya ve donanım durumuna senkronize ol
-    if (currentVoiceRoom && socket.connected) {
-        console.log('[Voice] Yeniden bağlanıldı, ses odası senkronize ediliyor:', currentVoiceRoom);
-        socket.emit('join-voice-room', currentVoiceRoom);
-        socket.emit('voice-state-update', { mic: !isMicMuted, deaf: !isDeafened });
-        setTimeout(() => {
-            if (typeof checkAndHealVoice === 'function') checkAndHealVoice();
-        }, 800);
-    }
+    // Ses odasındayken socket koptuysa aynı oturumla sessizce geri bağlan
+    if (window.voice && window.voice.roomId) window.voice.resync();
 });
 
-// P2P Ses sinyali köprüsü üzerinden doğrudan gelen sinyaller
-socket.on('voice-signal', ({ fromPeerId, fromUsername, type, data }) => {
-    if (!currentVoiceRoom || !fromPeerId) return;
-    if (type === 'mesh-ping') {
-        // Karşı taraf ping attı, hâlâ odadayız
-        socket.emit('voice-signal', { toPeerId: fromPeerId, type: 'mesh-pong' });
-    } else if (type === 'request-reconnect') {
-        console.log(`[Voice Signal] ${fromPeerId} kişisinden yeniden bağlanma talebi geldi.`);
-        if (typeof healSpecificPeerConnection === 'function') {
-            healSpecificPeerConnection(fromPeerId);
-        }
-    }
+// Sunucu bu bağlantıyı tanımadıysa oturumu yeniden doğrula
+socket.on('auth-required', () => {
+    if (typeof verifySession === 'function') verifySession();
 });
 
 let peer, myPeerId, myUsername;
 
-// Güvenilir STUN ve TURN (OpenRelay) sunucuları listesi
-// Simetrik NAT / Mobil veri / Kısıtlı ağlarda kullanıcıların birbirini duyamama sorununu çözer
-const RTC_ICE_SERVERS = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    { urls: 'stun:openrelay.metered.ca:80' },
-    {
-        urls: 'turn:openrelay.metered.ca:80',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-    },
-    {
-        urls: 'turn:openrelay.metered.ca:443',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-    },
-    {
-        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
+// ICE (STUN/TURN) sunucuları sunucudan alınır; TURN anahtarları kodda durmaz.
+let RTC_ICE_SERVERS = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+let iceServersFetchedAt = 0;
+async function getIceServers() {
+    if (Date.now() - iceServersFetchedAt < 30 * 60 * 1000) return RTC_ICE_SERVERS;
+    try {
+        const r = await fetch('/api/ice-servers', {
+            credentials: 'same-origin',
+            headers: { 'Authorization': `Bearer ${localStorage.getItem('sessionToken') || ''}` }
+        });
+        if (r.ok) {
+            const data = await r.json();
+            if (data && Array.isArray(data.iceServers) && data.iceServers.length) {
+                RTC_ICE_SERVERS = data.iceServers;
+                iceServersFetchedAt = Date.now();
+            }
+        }
+    } catch (e) {
+        console.warn('[ICE] Sunucu listesi alınamadı, yalnızca STUN kullanılacak.');
     }
-];
-
-let myUserId = localStorage.getItem('userId');
-if (!myUserId) {
-    myUserId = 'user_' + Math.random().toString(36).substr(2, 9) + '_' + Date.now();
-    localStorage.setItem('userId', myUserId);
+    return RTC_ICE_SERVERS;
 }
+
+let myUserId = localStorage.getItem('userId') || '';
 let myAvatar = localStorage.getItem('avatar') || '';
 let myAdminToken = localStorage.getItem('adminToken') || '';
 let amIAdmin = false;
@@ -83,7 +69,6 @@ let currentVoiceRoom = null;
 let localAudioStream = null;
 let localVideoStream = null;
 let privateCall = null;
-let voiceCalls = {};
 let allUsersList = {};
 
 // Kullanıcı özel ses seviyesi hafızası (peerId -> 0.0 - 1.0)
@@ -95,7 +80,6 @@ let selectedMessageIds = new Set();
 let channelUnread = {};
 
 let localScreenStream = null;
-let screenShareCalls = {};
 let screenShareStreams = {};
 
 let audioContext = null;
@@ -202,17 +186,9 @@ async function applyAudioSettingsLive() {
         const newStream = await getVoiceStream();
         const newTrack = newStream.getAudioTracks()[0];
         localAudioStream = newStream;
-        if (newTrack) {
-            for (const pId in voiceCalls) {
-                try {
-                    const pc = voiceCalls[pId].peerConnection;
-                    const sender = pc && pc.getSenders().find(s => s.track && s.track.kind === 'audio');
-                    if (sender) await sender.replaceTrack(newTrack);
-                } catch (e) { console.warn('[Audio] replaceTrack uyarısı:', e); }
-            }
-        }
-        stopMonitor(myPeerId);
-        monitorSpeech(localAudioStream, myPeerId);
+        if (newTrack) await voice.replaceLocalStream(newStream);
+        stopMonitor(myUserId);
+        monitorSpeech(localAudioStream, myUserId);
         oldStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
         applyHardwareStates();
     } catch (e) {
@@ -286,23 +262,14 @@ function attachTrackEndedRecovery(stream) {
             if (!currentVoiceRoom) return;
             try {
                 const newStream = await getVoiceStream();
-                if (newStream) {
+                if (newStream && currentVoiceRoom) {
                     localAudioStream = newStream;
                     applyHardwareStates();
-                    monitorSpeech(localAudioStream, myPeerId);
-
-                    const newTrack = newStream.getAudioTracks()[0];
-                    if (newTrack) {
-                        for (let pId in voiceCalls) {
-                            try {
-                                const pc = voiceCalls[pId].peerConnection;
-                                const sender = pc?.getSenders().find(s => s.track?.kind === 'audio');
-                                if (sender) {
-                                    sender.replaceTrack(newTrack).catch(e => console.warn('replaceTrack uyarısı:', e));
-                                }
-                            } catch(e) {}
-                        }
-                    }
+                    stopMonitor(myUserId);
+                    monitorSpeech(localAudioStream, myUserId);
+                    await voice.replaceLocalStream(newStream);
+                } else if (newStream) {
+                    newStream.getTracks().forEach(t => t.stop());
                 }
             } catch(e) {
                 console.error('[Audio] Yeni mikrofon akışı alınamadı:', e);
@@ -552,6 +519,7 @@ const headSVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentCo
 
 // ONAYLANAN GİRİŞ İŞLEMİNİ YÖNETEN YARDIMCI FONKSİYON
 let peerInitialized = false;
+let serversLoadedOnce = false;
 let isAuthenticated = false;
 let authCheckFinished = false;
 let googleAuthInitialized = false;
@@ -593,7 +561,16 @@ function handleLoginSuccess(data, skipPeerInit) {
 
     if (loginScreenWrapper) loginScreenWrapper.style.display = 'none';
     if (appContainer) appContainer.style.display = 'flex';
-    
+
+    // Sunucular/kanallar PeerJS'i beklemeden yüklensin
+    if (!serversLoadedOnce) {
+        serversLoadedOnce = true;
+        loadServersAndInit(true);
+    }
+    if (socket.connected && !skipPeerInit) {
+        socket.emit('register', myPeerId || null, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
+    }
+
     if (data.isNewUser) {
         // İlk kez giriyorsa kullanıcı adı ve fotoğraf için modalı aç, sese/peere hemen bağlanma
         openProfileModal(true);
@@ -700,43 +677,54 @@ if (sessionToken && sessionToken !== 'null' && sessionToken !== 'undefined') {
         peerInitialized = true;
         initializePeer();
     }
-
-    // Sunucudan güncel bilgileri al
-    fetch('/api/auth/me', {
-        credentials: 'same-origin',
-        headers: { 'Authorization': `Bearer ${sessionToken}` }
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.success) {
-            // skipPeerInit=true: peer zaten başlatıldı, tekrar başlatma
-            handleLoginSuccess(data, peerInitialized);
-        } else {
-            clearSession();
-            location.reload();
-        }
-        finishAuthCheck();
-    })
-    .catch(() => {
-        // Sunucu erişilemez durumdaysa mevcut bilgilerle devam et
-        // (internet kesintisi olabilir, kullanıcıyı çıkartma)
-        console.warn('Sunucu/api/auth/me erişilemedi, önbellek bilgileriyle devam ediliyor.');
-        finishAuthCheck();
-    });
+    verifySession();
 } else {
     showLoginScreen();
     // HttpOnly çerez JavaScript tarafından okunamaz; oturumu sunucuya sorarak
     // geri alırız. Böylece localStorage yoksa da kullanıcı tekrar giriş yapmaz.
-    fetch('/api/auth/me', { credentials: 'same-origin' })
-        .then(r => r.json())
-        .then(data => {
-            if (data.success) handleLoginSuccess(data, false);
+    verifySession({ silentIfMissing: true });
+}
+
+// Oturumu sunucuya sorar. YALNIZCA sunucu açıkça "geçersiz" (401) derse çıkış yapılır.
+// Ağ hatası, sunucunun uyanıyor olması (Render) veya 5xx durumunda kullanıcı
+// içeride kalır ve kısa aralıklarla tekrar denenir.
+// var: fonksiyon yukarıda (tanımdan önce) çağrıldığı için hoisting gerekli
+var sessionRetryTimer = null;
+var sessionRetryDelay = 2000;
+function verifySession(opts = {}) {
+    clearTimeout(sessionRetryTimer);
+    const token = localStorage.getItem('sessionToken');
+    fetch('/api/auth/me', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+    })
+    .then(async r => {
+        if (r.status === 401) {
+            if (isAuthenticated || localStorage.getItem('sessionToken')) {
+                clearSession();
+                location.reload();
+            }
             finishAuthCheck();
-        })
-        .catch(() => {
-            console.warn('Oturum çerezi doğrulanamadı.');
-            finishAuthCheck();
-        });
+            return;
+        }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        if (data.success) {
+            sessionRetryDelay = 2000;
+            handleLoginSuccess(data, peerInitialized);
+            // Socket önceden oturumsuz bağlandıysa yeni bilgilerle kaydol
+            if (socket.connected) socket.emit('register', myPeerId || null, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
+        }
+        finishAuthCheck();
+    })
+    .catch(() => {
+        finishAuthCheck();
+        if (opts.silentIfMissing && !localStorage.getItem('sessionToken')) return;
+        console.warn('[Oturum] Sunucuya ulaşılamadı, ' + Math.round(sessionRetryDelay / 1000) + ' sn sonra tekrar denenecek.');
+        sessionRetryTimer = setTimeout(() => verifySession(opts), sessionRetryDelay);
+        sessionRetryDelay = Math.min(sessionRetryDelay * 2, 30000);
+    });
 }
 
 // Form ve Görünüm Geçişleri
@@ -1311,12 +1299,16 @@ if (profileSaveBtn) {
     });
 }
 
-function initializePeer() {
+// PeerJS yalnızca birebir görüntülü aramalar için kullanılır.
+// Sesli odalar ve yayınlar voice-engine.js (doğrudan WebRTC) ile çalışır.
+async function initializePeer() {
     if (peer && !peer.destroyed) return;
 
     const isHttps = location.protocol === 'https:';
     const defaultPort = isHttps ? 443 : 80;
     const port = location.port ? parseInt(location.port, 10) : defaultPort;
+    const iceServers = await getIceServers();
+    if (peer && !peer.destroyed) return;
 
     peer = new Peer(undefined, {
         path: '/peerjs',
@@ -1324,93 +1316,39 @@ function initializePeer() {
         port: port,
         secure: isHttps,
         pingInterval: 5000,
-        config: {
-            iceServers: RTC_ICE_SERVERS,
-            sdpSemantics: 'unified-plan',
-            iceCandidatePoolSize: 10
-        }
+        config: { iceServers, sdpSemantics: 'unified-plan' }
     });
 
     peer.on('open', id => {
         myPeerId = id;
-        console.log('[PeerJS] Bağlantı başarılı, Peer ID:', myPeerId);
-        socket.emit('register', myPeerId, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
-        loadServersAndInit(true);
-
-        // Eğer bir ses odasındayken peer yeni id aldıysa veya yeniden bağlandıysa odaya senkronize ol
-        if (currentVoiceRoom && socket.connected) {
-            socket.emit('join-voice-room', currentVoiceRoom);
-            socket.emit('voice-state-update', { mic: !isMicMuted, deaf: !isDeafened });
-            setTimeout(() => {
-                if (typeof checkAndHealVoice === 'function') checkAndHealVoice();
-            }, 500);
+        if (socket.connected) {
+            socket.emit('register', myPeerId, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
         }
     });
 
     peer.on('disconnected', () => {
-        console.warn('[PeerJS] Sinyal sunucusu ile bağlantı kesildi. Otomatik yeniden bağlanılıyor...');
         if (peer && !peer.destroyed) {
-            try { peer.reconnect(); } catch(e) {}
+            setTimeout(() => { try { if (peer && !peer.destroyed && peer.disconnected) peer.reconnect(); } catch (e) {} }, 1500);
         }
     });
 
     peer.on('close', () => {
-        console.warn('[PeerJS] Peer tamamen kapandı. Yeniden başlatılıyor...');
         peer = null;
-        setTimeout(() => initializePeer(), 1000);
+        setTimeout(() => initializePeer(), 2000);
     });
 
     peer.on('error', err => {
-        console.warn('[PeerJS Hata]:', err ? err.type : err, err ? err.message : '');
-        if (err && (err.type === 'disconnected' || err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error' || err.type === 'socket-closed')) {
-            if (peer && !peer.destroyed && peer.disconnected) {
-                try { peer.reconnect(); } catch (e) {}
-            }
-        } else if (err && err.type === 'unavailable-id') {
+        console.warn('[PeerJS]', err ? err.type : err);
+        if (err && err.type === 'unavailable-id') {
             peer = null;
             setTimeout(() => initializePeer(), 1000);
         }
     });
 
     peer.on('call', async call => {
-        if (call.metadata && call.metadata.type === 'voice-room') {
-            if (!localAudioStream || !localAudioStream.getAudioTracks().some(t => t.readyState === 'live')) {
-                try {
-                    localAudioStream = await getVoiceStream();
-                    monitorSpeech(localAudioStream, myPeerId);
-                    applyHardwareStates();
-                } catch (err) {
-                    console.error('[Voice] Gelen aramada mikrofon akışı alınamadı:', err);
-                }
-            }
-            call.answer(localAudioStream);
-            if (typeof handleVoiceRoomCall === 'function') {
-                handleVoiceRoomCall(call, call.peer, true);
-            }
-            return;
-        }
-
-        if (call.metadata && call.metadata.type === 'screen-share') {
-            call.answer();
-            call.on('stream', remoteStream => {
-                screenShareStreams[call.peer] = remoteStream;
-                if (typeof attachStreamToStage === 'function') {
-                    const uname = (latestVoiceRoomsState[currentVoiceRoom] && latestVoiceRoomsState[currentVoiceRoom][call.peer])
-                        ? latestVoiceRoomsState[currentVoiceRoom][call.peer].username
-                        : 'Kullanıcı';
-                    attachStreamToStage(call.peer, uname, remoteStream);
-                }
-                socket.emit('get-voice-state');
-            });
-            call.on('close', () => {
-                delete screenShareStreams[call.peer];
-                const watchModal = document.getElementById('screen-watch-modal');
-                if (watchModal && watchModal.style.display === 'flex' && watchModal.dataset.watchingPeerId === call.peer) {
-                    closeScreenWatchModal();
-                }
-                if (typeof clearStreamStageIfPeer === 'function') clearStreamStageIfPeer(call.peer);
-                socket.emit('get-voice-state');
-            });
+        // Eski sürüm istemcilerden gelen ses odası / yayın çağrılarını yok say
+        if (call.metadata && (call.metadata.type === 'voice-room' || call.metadata.type === 'screen-share')) {
+            try { call.close(); } catch (e) {}
             return;
         }
 
@@ -1432,18 +1370,18 @@ function initializePeer() {
                 await obtainLocalStream();
                 call.answer(localVideoStream);
                 privateCall = call;
-                openVideoModal(); 
+                openVideoModal();
                 addVideoStream(localVideoStream, 'local', 'Sen');
-                monitorSpeech(localVideoStream, myPeerId);
-                
+                monitorSpeech(localVideoStream, 'local');
+
                 call.on('stream', userStream => {
                     optimizeVoiceCall(call);
                     addVideoStream(userStream, call.peer, callerName);
                     monitorSpeech(userStream, call.peer);
                 });
                 call.on('close', () => endPrivateCall());
-            } catch (err) { 
-                showCustomAlert("Hata", "Kameraya/Mikrofona erişim sağlanamadı: " + err.message); 
+            } catch (err) {
+                showCustomAlert("Hata", "Kameraya/Mikrofona erişim sağlanamadı: " + err.message);
             }
         };
 
@@ -1454,59 +1392,13 @@ function initializePeer() {
     });
 }
 
-// PeerJS Kalp Atışı: Sekme uzun süre boşta kaldığında sinyal sunucusundan koparsa otomatik kurtarır
+// Sinyal sunucusundan kopulduysa (uzun süre arka planda kalma vb.) yeniden bağlan
 setInterval(() => {
     if (peer && !peer.destroyed && peer.disconnected) {
-        console.log('[PeerJS Heartbeat] Sinyal bağlantısı kopuk, peer.reconnect() deneniyor...');
         try { peer.reconnect(); } catch(e) {}
     }
-}, 4000);
+}, 15000);
 
-toggleDeafBtn.addEventListener('click', () => {
-    isDeafened = !isDeafened;
-    if (isDeafened) {
-        prevMicMuted = isMicMuted;
-        isMicMuted = true;
-    } else {
-        isMicMuted = prevMicMuted;
-    }
-    applyHardwareStates();
-});
-
-
-toggleMicBtn.addEventListener('click', () => {
-    if (isDeafened) return;
-    isMicMuted = !isMicMuted;
-    applyHardwareStates();
-});
-
-let lastSentVoiceState = null;
-socket.on('connect', () => { lastSentVoiceState = null; });
-
-function applyHardwareStates() {
-    const pttOn = !!(window.voiceKeySettings && window.voiceKeySettings.pttEnabled && currentVoiceRoom && !window.pttKeyHeld);
-    const effectivelyMuted = isMicMuted || pttOn;
-    toggleMicBtn.classList.toggle('strikethrough-icon', effectivelyMuted);
-    toggleDeafBtn.classList.toggle('strikethrough-icon', isDeafened);
-    document.body.classList.toggle('ptt-active', !!(window.voiceKeySettings && window.voiceKeySettings.pttEnabled && window.pttKeyHeld));
-
-    if (localAudioStream) {
-        localAudioStream.getAudioTracks().forEach(track => { track.enabled = !effectivelyMuted; });
-    }
-
-    for (let id in voiceCalls) {
-        const aud = document.getElementById('audio-' + id);
-        if (!aud) continue;
-        // Giriş zili bitene kadar tutulan ses sağırlıkla açılmasın
-        aud.muted = aud.dataset.joinHold === '1' ? true : isDeafened;
-    }
-
-    const nextVoiceState = { mic: !effectivelyMuted, deaf: !isDeafened };
-    if (!lastSentVoiceState || lastSentVoiceState.mic !== nextVoiceState.mic || lastSentVoiceState.deaf !== nextVoiceState.deaf) {
-        lastSentVoiceState = nextVoiceState;
-        socket.emit('voice-state-update', nextVoiceState);
-    }
-}
 
 // -----------------------------------------
 // Global Sağ Liste - KULLANICILAR
@@ -1706,10 +1598,20 @@ function handleSelectedImageFile(file) {
         }
         return;
     }
+    if (file.size > 15 * 1024 * 1024) {
+        showCustomAlert("Dosya Çok Büyük", "Görsel en fazla 15 MB olabilir.");
+        return;
+    }
     const reader = new FileReader();
     reader.onload = function(e) {
         const dataUrl = e.target.result;
-        if (file.type === 'image/gif' || file.size < 800 * 1024) {
+        if (file.type === 'image/gif') {
+            if (file.size > 2 * 1024 * 1024) {
+                showCustomAlert("GIF Çok Büyük", "Hareketli GIF en fazla 2 MB olabilir.");
+                return;
+            }
+            setPendingImage(dataUrl, file.name);
+        } else if (file.size < 150 * 1024) {
             setPendingImage(dataUrl, file.name);
         } else {
             const img = new Image();
@@ -1731,7 +1633,8 @@ function handleSelectedImageFile(file) {
                 canvas.height = h;
                 const ctx = canvas.getContext('2d');
                 ctx.drawImage(img, 0, 0, w, h);
-                const compressedUrl = canvas.toDataURL('image/jpeg', 0.85);
+                const webp = canvas.toDataURL('image/webp', 0.82);
+                const compressedUrl = webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.82);
                 setPendingImage(compressedUrl, file.name);
             };
             img.onerror = function() {
@@ -1783,17 +1686,25 @@ function closeImageLightbox() {
 
 const messageSound = new Audio('/sounds/Discord-Mesaj-Sesi-Efekti.wav');
 socket.on('create-message', (message, senderName, msgId, isSystem, image) => {
+    if (message && typeof message === 'object' && message.roomId && message.roomId !== canonicalTextRoom(currentTextRoom)) return;
     const msg = (typeof normalizeIncomingMessage === 'function')
         ? normalizeIncomingMessage(message, senderName, msgId, isSystem, image)
         : { id: msgId, sender: senderName, text: message, isSystem: !!isSystem, image: image || null, pinned: false, replyTo: null, reactions: {}, mentions: [] };
     (window.appendMessage || appendMessage)(msg.sender, msg.text, msg.id, msg.isSystem, msg.pinned, msg.image, msg);
     activeRoomMessages.push(msg);
-    if (!msg.isSystem) {
-        messageSound.play().catch(e => console.log("Audio play failed:", e));
+    if (!msg.isSystem && msg.sender !== myUsername) {
+        messageSound.currentTime = 0;
+        messageSound.play().catch(() => {});
     }
 });
 
-socket.on('chat-history', (history) => {
+socket.on('chat-error', (msg) => {
+    if (typeof showCustomAlert === 'function') showCustomAlert('Mesaj gönderilemedi', String(msg || ''));
+});
+
+socket.on('chat-history', (history, roomId) => {
+    // Hızlı kanal değiştirmede eski kanalın geçmişi yeni kanalın üstüne yazılmasın
+    if (roomId && canonicalTextRoom(roomId) !== canonicalTextRoom(currentTextRoom)) return;
     messages.innerHTML = '';
     activeRoomMessages = (history || []).map(m => ({
         id: m.id,
@@ -1862,7 +1773,9 @@ function appendMessage(sender, msg, msgId, isSystem, isPinned, image) {
     const textWrapper = document.createElement('div');
     textWrapper.className = 'message-text-wrapper';
     if (isSystem) {
-        textWrapper.innerHTML = `<span>${msg || ''}</span>`;
+        const sysSpan = document.createElement('span');
+        sysSpan.textContent = msg || '';
+        textWrapper.appendChild(sysSpan);
     } else {
         const strong = document.createElement('strong');
         strong.textContent = sender + ':';
@@ -2167,332 +2080,265 @@ voiceChannels.forEach(channel => {
 });
 
 let latestVoiceRoomsState = {};
-const lastMeshRetryTimes = {};
-let knownVoicePeers = new Set();
-// Odaya biz girerken zaten içeride olanlar. Bunların sesi giriş zilini beklemez.
-let audibleVoicePeers = new Set();
-// Yeni katılanlar: zil bitene kadar hoparlöre verilmez.
-const joiningVoicePeers = new Set();
-const gatedVoiceTimers = new Map();
-let joinChimeEndsAt = 0;
-// voice-join.wav'ın ilk ~1.21 sn'si sessiz; asıl zil 1.21–1.80 sn arasında.
-const JOIN_SOUND_CUE = 1.20;
-const JOIN_CHIME_MS = 780;
+
+// -----------------------------------------
+// Ses motoru bağlantısı (voice-engine.js)
+// -----------------------------------------
+const voice = new VoiceEngine({
+    socket,
+    getIceServers,
+    myUserId: () => myUserId,
+    debug: localStorage.getItem('loncaVoiceDebug') === '1',
+    handlers: {
+        onRemoteAudio: (userId, stream) => playRemoteAudio(stream, userId),
+        onRemoteAudioGone: (userId) => { removeRemoteAudio(userId); stopMonitor(userId); },
+        onRemoteScreen: (userId, stream) => {
+            screenShareStreams[userId] = stream;
+            if (typeof attachStreamToStage === 'function' && voice.watching.has(userId)) {
+                const entry = (latestVoiceRoomsState[currentVoiceRoom] || {})[userId];
+                attachStreamToStage(userId, entry ? entry.username : 'Kullanıcı', stream);
+            }
+        },
+        onRemoteScreenGone: (userId) => {
+            delete screenShareStreams[userId];
+            if (typeof clearStreamStageIfPeer === 'function') clearStreamStageIfPeer(userId);
+        },
+        onSessionReplaced: () => {
+            finishLocalVoiceTeardown();
+            showCustomAlert('Ses', 'Başka bir sekmeden veya cihazdan sese bağlandın; bu sekmedeki ses bağlantısı kapatıldı.');
+        }
+    }
+});
+window.voice = voice;
+
+function currentHardwareState() {
+    const pttOn = !!(window.voiceKeySettings && window.voiceKeySettings.pttEnabled && currentVoiceRoom && !window.pttKeyHeld);
+    // Not: "deaf: true" = kulaklık AÇIK (sunucu/arayüz bu kuralı kullanıyor)
+    return { mic: !(isMicMuted || pttOn), deaf: !isDeafened };
+}
+
+// Socket yeniden bağlandığında motorun kullandığı yeniden katılma çağrısı
+const _voiceResync = voice.resync.bind(voice);
+voice.resync = (state) => _voiceResync(state || currentHardwareState());
+
+// -----------------------------------------
+// Mikrofon / kulaklık durumu
+// -----------------------------------------
+toggleDeafBtn.addEventListener('click', () => {
+    isDeafened = !isDeafened;
+    if (isDeafened) {
+        prevMicMuted = isMicMuted;
+        isMicMuted = true;
+    } else {
+        isMicMuted = prevMicMuted;
+    }
+    applyHardwareStates();
+});
+
+toggleMicBtn.addEventListener('click', () => {
+    if (isDeafened) return;
+    isMicMuted = !isMicMuted;
+    applyHardwareStates();
+});
+
+let lastSentVoiceState = null;
+socket.on('connect', () => { lastSentVoiceState = null; });
+
+function applyHardwareStates() {
+    const state = currentHardwareState();
+    toggleMicBtn.classList.toggle('strikethrough-icon', !state.mic);
+    toggleDeafBtn.classList.toggle('strikethrough-icon', isDeafened);
+    document.body.classList.toggle('ptt-active', !!(window.voiceKeySettings && window.voiceKeySettings.pttEnabled && window.pttKeyHeld));
+
+    if (localAudioStream) {
+        localAudioStream.getAudioTracks().forEach(track => { track.enabled = state.mic; });
+    }
+    audioContainer.querySelectorAll('audio').forEach(aud => { aud.muted = isDeafened; });
+    if (screenAudioMutedByDeafen()) { /* yayın sesi de sağırlıkta kısılır */ }
+
+    if (!currentVoiceRoom) return;
+    if (!lastSentVoiceState || lastSentVoiceState.mic !== state.mic || lastSentVoiceState.deaf !== state.deaf) {
+        lastSentVoiceState = state;
+        socket.emit('voice-state-update', state);
+    }
+}
+
+function screenAudioMutedByDeafen() {
+    const v = document.getElementById('stream-stage-video');
+    if (v && v.srcObject && v.srcObject !== localScreenStream) v.muted = isDeafened;
+    return isDeafened;
+}
+
+// -----------------------------------------
+// Odaya giriş / çıkış
+// -----------------------------------------
+let voiceJoinInProgress = false;
 
 async function connectVoiceRoom(room) {
-    if (!room) return;
-
-    // Peer bağlantısı hazır değilse başlat veya bekle
-    if (!peer || peer.destroyed) {
-        initializePeer();
-    } else if (peer.disconnected) {
-        try { peer.reconnect(); } catch(e) {}
-    }
-
-    // Oda değiştirirken önce önceki akışı ve çağrıları temiz kapat
-    disconnectVoiceRoom(false);
-
+    if (!room || voiceJoinInProgress) return;
+    voiceJoinInProgress = true;
     try {
-        localAudioStream = await getVoiceStream();
-        monitorSpeech(localAudioStream, myPeerId);
-        applyHardwareStates();
-    } catch (e) {
-        console.warn('[Voice] Mikrofon alınamadı:', e);
-        showCustomAlert("Mikrofon", micErrorMessage(e));
-        return;
-    }
+        // Ses çalabilmek için tarayıcı ses bağlamını kullanıcı tıklamasıyla aç
+        initAudioContext();
+        voiceSounds.preload();
 
-    currentVoiceRoom = room;
-    applyHardwareStates();
-    // Odaya girerken mevcut kullanıcıları kaydet ki onlar için tekrar giriş sesi çalmasın
-    if (latestVoiceRoomsState && latestVoiceRoomsState[room]) {
-        knownVoicePeers = new Set(Object.keys(latestVoiceRoomsState[room]).filter(id => id && id !== myPeerId));
-    } else {
-        knownVoicePeers = new Set();
-    }
-    audibleVoicePeers = new Set(knownVoicePeers);
-    joiningVoicePeers.clear();
-    gatedVoiceTimers.forEach(timer => clearTimeout(timer));
-    gatedVoiceTimers.clear();
-
-    document.querySelectorAll('.voice-channel').forEach(c => c.classList.remove('active'));
-    const targetEl = document.querySelector(`.voice-channel[data-room="${room}"]`);
-    if (targetEl) targetEl.classList.add('active');
-
-    voiceConnectionInfo.style.display = 'flex';
-    let cleanRoomName = room;
-    let cleanServerName = 'Lonca Sunucusu';
-    if (room.startsWith('serverVoice_')) {
-        const parts = room.split('_');
-        const sId = parts[1];
-        const cName = parts.slice(2).join('_');
-        cleanRoomName = cName;
-        const serverObj = joinedServers.find(s => s.id === sId);
-        if (serverObj) {
-            cleanServerName = serverObj.name;
+        const switching = !!currentVoiceRoom;
+        if (!localAudioStream || !localAudioStream.getAudioTracks().some(t => t.readyState === 'live')) {
+            try {
+                localAudioStream = await getVoiceStream();
+            } catch (e) {
+                console.warn('[Ses] Mikrofon alınamadı:', e);
+                showCustomAlert("Mikrofon", micErrorMessage(e));
+                return;
+            }
         }
-    }
-    activeVoiceRoomName.textContent = `"${cleanRoomName}" / ${cleanServerName}`;
-    socket.emit('join-voice-room', room);
-    playVoiceJoinSound();
+        if (switching) {
+            stopScreenSharing();
+            audioContainer.querySelectorAll('audio').forEach(a => removeRemoteAudio(a.id.replace('audio-', '')));
+        }
 
-    // Sunucuya donanım durumumuzu güncellet
-    setTimeout(() => {
-        // PTT / sağırlık dahil gerçek durumu gönder (isMicMuted tek başına yanıltıcı)
+        currentVoiceRoom = room;
+        knownVoiceMembers = new Map();
+        const existing = latestVoiceRoomsState[room] || {};
+        Object.keys(existing).forEach(uid => { if (uid !== myUserId) knownVoiceMembers.set(uid, { lastSeen: Date.now() }); });
+
+        stopMonitor(myUserId);
+        monitorSpeech(localAudioStream, myUserId);
         lastSentVoiceState = null;
         applyHardwareStates();
-        checkAndHealVoice();
-    }, 200);
+        await voice.join(room, localAudioStream, currentHardwareState());
+        lastSentVoiceState = currentHardwareState();
+        voiceSounds.play('join');
+
+        document.querySelectorAll('.voice-channel').forEach(c => c.classList.toggle('active', c.dataset.room === room));
+        voiceConnectionInfo.style.display = 'flex';
+        activeVoiceRoomName.textContent = describeVoiceRoom(room);
+    } finally {
+        voiceJoinInProgress = false;
+    }
 }
 
-// Odaya girildiğinde odadaki mevcut kullanıcılara doğrudan çağrı başlat
-socket.on('voice-join-success', (usersInRoom) => {
-    console.log('[Voice Mesh] Odaya giriş başarılı, odadaki kullanıcılar:', usersInRoom);
-    for (let pId in usersInRoom) {
-        if (pId && pId !== myPeerId) {
-            // Biz girerken içeride olanlar yeni katılan sayılmaz; sesleri hemen açılır.
-            releaseVoiceAfterJoin(pId, true);
-            callVoicePeer(pId);
+function describeVoiceRoom(room) {
+    let roomName = room;
+    let serverName = 'Lonca';
+    if (room.startsWith('serverVoice_')) {
+        const server = joinedServers.find(s => room.startsWith('serverVoice_' + s.id + '_'));
+        if (server) {
+            serverName = server.name;
+            roomName = room.slice(('serverVoice_' + server.id + '_').length);
         }
     }
-});
+    return `"${roomName}" / ${serverName}`;
+}
 
-socket.on('voice-user-joined', (data) => {
-    // Bulunduğumuz ses odasına biri girdiğinde Discord katılma sesini ANINDA çal
-    if (currentVoiceRoom && currentVoiceRoom === data.roomId && data.peerId !== myPeerId) {
-        if (data.peerId) {
-            knownVoicePeers.add(data.peerId);
-            holdVoiceForJoinChime(data.peerId);
-        } else {
-            playVoiceJoinSound();
-        }
+bottomLeaveVoiceBtn.addEventListener('click', () => disconnectVoiceRoom(true));
 
-        // Yeni katılan kişinin bize çağrı başlatması beklenir; eğer 3.5 saniye içinde
-        // bağlantı kurulamazsa (örneğin sinyal gecikmesi / NAT durumu) karşı tarafa kendimiz bağlanırız.
-        setTimeout(() => {
-            if (currentVoiceRoom && currentVoiceRoom === data.roomId && data.peerId !== myPeerId) {
-                if (!isCallHealthy(data.peerId)) {
-                    console.log(`[Voice Mesh Fallback] ${data.peerId} ile bağlantı henüz oturmadı, yedek çağrı yapılıyor...`);
-                    callVoicePeer(data.peerId);
-                }
-            }
-        }, 3500);
+function disconnectVoiceRoom(playSound = true) {
+    if (!currentVoiceRoom) return;
+    if (playSound) voiceSounds.play('leave');
+    stopScreenSharing();
+    voice.leave();
+    finishLocalVoiceTeardown();
+}
+
+// Sesten çıkışın yerel kısmı (sunucuya ayrıca bildirmeden)
+function finishLocalVoiceTeardown() {
+    if (localScreenStream) stopScreenSharing();
+    screenShareStreams = {};
+    if (localAudioStream) {
+        try { localAudioStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        localAudioStream = null;
     }
+    stopMonitor(myUserId);
+    lastSentVoiceState = null;
+    document.querySelectorAll('.voice-channel').forEach(c => c.classList.remove('active'));
+    voiceConnectionInfo.style.display = 'none';
+    currentVoiceRoom = null;
+    knownVoiceMembers = new Map();
+    audioContainer.querySelectorAll('audio').forEach(ad => {
+        try { ad.pause(); ad.srcObject = null; } catch (e) {}
+        ad.remove();
+    });
+    const stageVideo = document.getElementById('stream-stage-video');
+    if (stageVideo) stageVideo.srcObject = null;
+    const stage = document.getElementById('stream-stage');
+    if (stage) stage.style.display = 'none';
+    applyHardwareStates();
+}
+
+socket.on('voice-join-denied', () => {
+    finishLocalVoiceTeardown();
+    voice.closeAll();
+    voice.roomId = null;
+    showCustomAlert('Ses', 'Bu ses kanalına giremezsin (kanal silinmiş veya sunucunun üyesi değilsin).');
 });
+
+// -----------------------------------------
+// Giriş / çıkış sesleri — kimin girip çıktığı kullanıcı kimliğiyle takip edilir.
+// Kısa kopmalar (yeniden bağlanma) ses çaldırmaz.
+// -----------------------------------------
+let knownVoiceMembers = new Map(); // userId -> { lastSeen }
+const MEMBER_LEAVE_GRACE_MS = 12000;
+
+function syncVoiceMembershipSounds(room) {
+    if (!currentVoiceRoom) return;
+    const now = Date.now();
+    room = room || {};
+    let joined = false;
+    for (const uid of Object.keys(room)) {
+        if (uid === myUserId) continue;
+        if (!knownVoiceMembers.has(uid)) joined = true;
+        knownVoiceMembers.set(uid, { lastSeen: now });
+    }
+    let left = false;
+    for (const [uid, info] of knownVoiceMembers) {
+        if (room[uid]) continue;
+        if (now - info.lastSeen > MEMBER_LEAVE_GRACE_MS) {
+            knownVoiceMembers.delete(uid);
+            left = true;
+        }
+    }
+    if (joined) voiceSounds.play('join');
+    else if (left) voiceSounds.play('leave');
+}
+
+// Listeden düşenlerin bekleme süresi dolunca çıkış sesini çalabilmek için
+setInterval(() => {
+    if (currentVoiceRoom) syncVoiceMembershipSounds(latestVoiceRoomsState[currentVoiceRoom]);
+}, 3000);
 
 socket.on('voice-user-left', (data) => {
-    // Bulunduğumuz ses odasından biri ayrıldığında ayrılma sesini çal ve kaynağı temizle
-    if (currentVoiceRoom && currentVoiceRoom === data.roomId && data.peerId !== myPeerId) {
-        playVoiceLeaveSound();
-        if (data.peerId) {
-            knownVoicePeers.delete(data.peerId);
-            clearJoinHold(data.peerId);
-        }
-        if (voiceCalls[data.peerId]) {
-            try { voiceCalls[data.peerId].close(); } catch(e) {}
-            delete voiceCalls[data.peerId];
-        }
-        removeRemoteAudio(data.peerId);
-        stopMonitor(data.peerId);
+    // Sunucu kişinin gerçekten ayrıldığını bildirdi: sesi hemen çal, bağlantıyı kapat
+    if (!currentVoiceRoom || !data || data.roomId !== currentVoiceRoom || data.userId === myUserId) return;
+    if (knownVoiceMembers.has(data.userId)) {
+        knownVoiceMembers.delete(data.userId);
+        voiceSounds.play('leave');
     }
+    voice.dropPeer(data.userId);
 });
 
-// P2P Sesli Mesh Bağlantı Yönetimi
-function handleVoiceRoomCall(call, targetPeerId, isIncoming) {
-    if (!call || !targetPeerId) return;
-
-    // Varsa eski veya askıda kalmış önceki çağrıyı temizle
-    if (voiceCalls[targetPeerId] && voiceCalls[targetPeerId] !== call) {
-        try { voiceCalls[targetPeerId].close(); } catch(e) {}
-    }
-    voiceCalls[targetPeerId] = call;
-
-    const onStreamReady = (remoteAudio) => {
-        optimizeVoiceCall(call);
-        playRemoteAudio(remoteAudio, targetPeerId);
-        monitorSpeech(remoteAudio, targetPeerId);
-    };
-
-    call.on('stream', remoteAudio => {
-        onStreamReady(remoteAudio);
-    });
-
-    call.on('close', () => {
-        removeRemoteAudio(targetPeerId);
-        stopMonitor(targetPeerId);
-        if (voiceCalls[targetPeerId] === call) {
-            delete voiceCalls[targetPeerId];
-        }
-    });
-
-    call.on('error', err => {
-        console.warn(`[VoiceCall Hatası - ${targetPeerId}]:`, err ? err.message : err);
-    });
-
-    // WebRTC PeerConnection durumunu canlı izle ve kopmalarda derhal onar
-    const pc = call.peerConnection;
-    if (pc) {
-        pc.oniceconnectionstatechange = () => {
-            console.log(`[ICE Durumu - ${targetPeerId}]:`, pc.iceConnectionState);
-            if (pc.iceConnectionState === 'failed') {
-                console.warn(`[ICE Failed] ${targetPeerId} ile bağlantı koptu, yeniden bağlanılıyor...`);
-                healSpecificPeerConnection(targetPeerId);
-            }
-        };
-        pc.onconnectionstatechange = () => {
-            console.log(`[Bağlantı Durumu - ${targetPeerId}]:`, pc.connectionState);
-            if (pc.connectionState === 'failed') {
-                console.warn(`[Connection Failed] ${targetPeerId} ile bağlantı koptu, yeniden bağlanılıyor...`);
-                healSpecificPeerConnection(targetPeerId);
-            }
-        };
-    }
-}
-
-async function callVoicePeer(targetPeerId) {
-    if (!currentVoiceRoom || !peer || peer.destroyed || !myPeerId) return;
-    if (targetPeerId === myPeerId) return;
-
-    if (peer.disconnected) {
-        try { peer.reconnect(); } catch(e) {}
-    }
-
-    // Mikrofon akışını garantiye al
-    if (!localAudioStream || !localAudioStream.getAudioTracks().some(t => t.readyState === 'live')) {
-        try {
-            localAudioStream = await getVoiceStream();
-            applyHardwareStates();
-            monitorSpeech(localAudioStream, myPeerId);
-        } catch(e) {
-            console.error('[Voice Mesh] Mikrofon akışı hazır değil:', e);
-            return;
-        }
-    }
-
-    try {
-        console.log(`[Voice Mesh] ${targetPeerId} için arama başlatılıyor...`);
-        const call = peer.call(targetPeerId, localAudioStream, {
-            metadata: { type: 'voice-room', from: myPeerId, room: currentVoiceRoom }
-        });
-        if (call) {
-            handleVoiceRoomCall(call, targetPeerId, false);
-        }
-    } catch(err) {
-        console.warn(`[Voice Mesh] ${targetPeerId} aranamadı:`, err);
-    }
-}
-
-function isCallHealthy(targetPeerId) {
-    const call = voiceCalls[targetPeerId];
-    if (!call) return false;
-    const pc = call.peerConnection;
-    if (!pc) return false;
-    const cState = pc.connectionState;
-    const iceState = pc.iceConnectionState;
-    if (cState === 'connected' || iceState === 'connected' || iceState === 'completed') {
-        return true;
-    }
-    return false;
-}
-
-function healSpecificPeerConnection(targetPeerId) {
-    if (!currentVoiceRoom || targetPeerId === myPeerId) return;
-    const now = Date.now();
-    if (lastMeshRetryTimes[targetPeerId] && now - lastMeshRetryTimes[targetPeerId] < 3000) {
-        return; // Kişi başına 3 saniyelik sınır
-    }
-    lastMeshRetryTimes[targetPeerId] = now;
-
-    if (voiceCalls[targetPeerId]) {
-        try { voiceCalls[targetPeerId].close(); } catch(e) {}
-        delete voiceCalls[targetPeerId];
-    }
-    removeRemoteAudio(targetPeerId);
-    stopMonitor(targetPeerId);
-
-    // Yedek sinyal kanalı üzerinden de bildirim gönder
-    socket.emit('voice-signal', { toPeerId: targetPeerId, type: 'request-reconnect' });
-
-    callVoicePeer(targetPeerId);
-}
-
-// Odadaki tüm kullanıcılar arasında eksiksiz P2P ağ sağlığı kontrolü (Self-Healing Mesh)
-function checkAndHealVoice() {
-    if (!currentVoiceRoom || !myPeerId) return;
-
-    if (peer && !peer.destroyed && peer.disconnected) {
-        try { peer.reconnect(); } catch(e) {}
-    }
-
-    if (audioContext && audioContext.state === 'suspended') {
-        audioContext.resume().catch(() => {});
-    }
-
-    // Duraklatılmış ses öğelerini yeniden oynat
-    audioContainer.querySelectorAll('audio').forEach(ad => {
-        if (ad.paused) {
-            ad.play().catch(() => {});
-        }
-    });
-
-    const currentRoomUsers = latestVoiceRoomsState[currentVoiceRoom];
-    if (!currentRoomUsers) return;
-
-    const peersInRoom = Object.keys(currentRoomUsers).filter(id => id && id !== myPeerId);
-
-    peersInRoom.forEach(peerId => {
-        if (!isCallHealthy(peerId)) {
-            const now = Date.now();
-            const lastRetry = lastMeshRetryTimes[peerId] || 0;
-            const elapsed = now - lastRetry;
-
-            // Çakışmayı (glare) önlemek için deterministik öncelik:
-            // Peer ID'si büyük olan hemen (3.5 sn sonra) çağrı dener, küçük olan ise 6 sn sonra yedek olarak dener.
-            if (myPeerId > peerId) {
-                if (elapsed > 3500) {
-                    console.log(`[Mesh Self-Heal] ${peerId} ile bağlantı eksik, otomatik bağlanılıyor (öncelikli)...`);
-                    healSpecificPeerConnection(peerId);
-                }
-            } else {
-                if (elapsed > 6000) {
-                    console.log(`[Mesh Self-Heal] ${peerId} ile bağlantı eksik, otomatik bağlanılıyor (ikincil)...`);
-                    healSpecificPeerConnection(peerId);
-                }
-            }
-        }
-    });
-
-    // Artık odada olmayan kişilerin eski çağrı ve ses elementlerini temizle
-    for (let callPeerId in voiceCalls) {
-        if (!currentRoomUsers[callPeerId]) {
-            try { voiceCalls[callPeerId].close(); } catch(e) {}
-            delete voiceCalls[callPeerId];
-            removeRemoteAudio(callPeerId);
-            stopMonitor(callPeerId);
-        }
-    }
-}
-
-// 3.5 saniyede bir odayı tarayıp eksik bağlantıları otomatik bağla
-setInterval(checkAndHealVoice, 3500);
-
-// Kullanıcı sekmeye geri döndüğünde anında kontrol et ve bağlantıları iyileştir
-window.addEventListener('focus', checkAndHealVoice);
-document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-        checkAndHealVoice();
-    }
+socket.on('kicked-from-voice', () => {
+    if (!currentVoiceRoom) return;
+    voiceSounds.play('leave');
+    voice.closeAll();
+    voice.roomId = null;
+    finishLocalVoiceTeardown();
+    showCustomAlert("Sesten Atıldın", "Bir yönetici seni ses kanalından çıkardı.");
 });
 
-socket.on('voice-user-state', ({ room, peerId, mic, deaf } = {}) => {
-    if (!room || !peerId) return;
+// -----------------------------------------
+// Ses kanalı listeleri
+// -----------------------------------------
+socket.on('voice-user-state', ({ room, userId, peerId, mic, deaf } = {}) => {
+    const id = userId || peerId;
+    if (!room || !id) return;
     const roomState = latestVoiceRoomsState[room];
-    if (roomState && roomState[peerId]) {
-        roomState[peerId].mic = mic;
-        roomState[peerId].deaf = deaf;
+    if (roomState && roomState[id]) {
+        roomState[id].mic = mic;
+        roomState[id].deaf = deaf;
     }
     const ul = document.getElementById('voice-users-' + room);
-    const li = ul && ul.querySelector('li[data-peer-id="' + peerId + '"]');
+    const li = ul && ul.querySelector('li[data-peer-id="' + CSS.escape(id) + '"]');
     if (!li) return;
     const mi = li.querySelector('.mic-state');
     const di = li.querySelector('.deaf-state');
@@ -2503,537 +2349,363 @@ socket.on('voice-user-state', ({ room, peerId, mic, deaf } = {}) => {
 socket.on('voice-rooms-state', (voiceRoomsData) => {
     latestVoiceRoomsState = voiceRoomsData || {};
 
-    // Odada yeni biri belirdiğinde (voice-user-joined sinyalinden önce bile gelse) anında giriş sesini çal
-    if (currentVoiceRoom && voiceRoomsData && voiceRoomsData[currentVoiceRoom]) {
-        const peersInCurrentRoom = Object.keys(voiceRoomsData[currentVoiceRoom]).filter(id => id && id !== myPeerId);
-        peersInCurrentRoom.forEach(pId => {
-            if (!knownVoicePeers.has(pId)) {
-                knownVoicePeers.add(pId);
-                holdVoiceForJoinChime(pId);
-            }
-        });
-        // Odadan çıkanları takip setinden temizle
-        knownVoicePeers.forEach(pId => {
-            if (!voiceRoomsData[currentVoiceRoom][pId]) {
-                knownVoicePeers.delete(pId);
-            }
-        });
+    if (currentVoiceRoom) {
+        const room = latestVoiceRoomsState[currentVoiceRoom] || {};
+        voice.updateRoster(room, currentHardwareState);
+        syncVoiceMembershipSounds(room);
     }
 
-    // Verisi olmayan odaların listesini boşalt (diğerleri aşağıda gerekirse yeniden çizilir)
+    // Verisi olmayan odaların listesini boşalt
     document.querySelectorAll('.voice-users').forEach(ul => {
         const roomId = ul.id.replace('voice-users-', '');
-        if (!voiceRoomsData || !voiceRoomsData[roomId]) { ul.innerHTML = ''; delete ul.dataset.sig; }
+        if (!latestVoiceRoomsState[roomId]) { ul.innerHTML = ''; delete ul.dataset.sig; }
     });
 
-    for (let r in voiceRoomsData) {
+    for (const r in latestVoiceRoomsState) {
         const ul = document.getElementById('voice-users-' + r);
-        if (ul) {
-            const byName = new Map();
-            for (let id in voiceRoomsData[r]) {
-                const userDataObj = voiceRoomsData[r][id];
-                const key = (userDataObj.username || id || '').trim().toLowerCase() || id;
-                const prev = byName.get(key);
-                if (!prev) { byName.set(key, { id, userDataObj }); continue; }
-                const score = (pid, data) => {
-                    let s = 0;
-                    if (pid === myPeerId) s += 10;
-                    if (data.avatar) s += 3;
-                    if (data.isSharingScreen) s += 2;
-                    if (data.userId) s += 1;
-                    return s;
-                };
-                if (score(id, userDataObj) >= score(prev.id, prev.userDataObj)) byName.set(key, { id, userDataObj });
-            }
-            // Yalnızca mic/deaf durumu değiştiyse listeyi yeniden çizme, ikonları yerinde güncelle
-            const sig = (amIAdmin ? 'A' : 'U') + '|' + (currentVoiceRoom === r ? 'in' : 'out') + '|' + myPeerId + '|' +
-                [...byName.values()].map(({ id, userDataObj }) =>
-                    [id, userDataObj.username || '', userDataObj.avatar ? userDataObj.avatar.length : 0, userDataObj.isSharingScreen ? 1 : 0].join(':')
-                ).join(',');
-            if (ul.dataset.sig === sig) {
-                for (const { id, userDataObj } of byName.values()) {
-                    const li = ul.querySelector('li[data-peer-id="' + id + '"]');
-                    if (!li) continue;
-                    const mi = li.querySelector('.mic-state');
-                    const di = li.querySelector('.deaf-state');
-                    if (mi) mi.classList.toggle('strikethrough-icon', userDataObj.mic === false);
-                    if (di) di.classList.toggle('strikethrough-icon', userDataObj.deaf === false);
-                }
-                continue;
-            }
-            const openVolumes = new Set();
-            ul.querySelectorAll('li[data-peer-id]').forEach(old => {
-                const v = old.querySelector('.voice-volume-control');
-                if (v && v.style.display === 'block') openVolumes.add(old.dataset.peerId);
-            });
-            ul.innerHTML = '';
-            ul.dataset.sig = sig;
-            for (const { id, userDataObj } of byName.values()) {
-                const li = document.createElement('li');
-                li.className = 'voice-user';
-                li.dataset.peerId = id;
-
-                const mainDiv = document.createElement('div');
-                mainDiv.className = 'voice-user-info';
-
-                const circle = document.createElement('div');
-                circle.className = 'voice-avatar';
-                circle.id = 'voice-user-avatar-' + id;
-                if (userDataObj.avatar) {
-                    circle.style.backgroundImage = `url(${userDataObj.avatar})`;
-                    circle.style.backgroundSize = 'cover';
-                }
-
-                const nameSpan = document.createElement('span');
-                nameSpan.textContent = userDataObj.username || (id === myPeerId ? myUsername : "Kullanıcı");
-                nameSpan.style.flexGrow = '1';
-                nameSpan.style.fontWeight = '500';
-                if (id === myPeerId) nameSpan.style.color = '#fff';
-
-                const statesContainer = document.createElement('div');
-                statesContainer.className = 'voice-user-states';
-
-                const mIcon = document.createElement('div');
-                mIcon.className = (userDataObj.mic === false) ? 'state-icon mic-state strikethrough-icon' : 'state-icon mic-state';
-                mIcon.innerHTML = micSVG;
-                statesContainer.appendChild(mIcon);
-
-                const dIcon = document.createElement('div');
-                dIcon.className = (userDataObj.deaf === false) ? 'state-icon deaf-state strikethrough-icon' : 'state-icon deaf-state';
-                dIcon.innerHTML = headSVG;
-                statesContainer.appendChild(dIcon);
-
-                if (amIAdmin && id !== myPeerId) {
-                    const kickVoiceBtn = document.createElement('button');
-                    kickVoiceBtn.className = 'kick-voice-btn';
-                    kickVoiceBtn.title = "Sesten At";
-                    kickVoiceBtn.innerHTML = `×`;
-                    kickVoiceBtn.onclick = (e) => {
-                        e.stopPropagation();
-                        showCustomConfirm("Sesten At", `${userDataObj.username || "Kullanıcı"} adlı kişiyi sesten atmak istediğinize emin misiniz?`, true, () => {
-                            socket.emit('kick-from-voice', id);
-                        });
-                    };
-                    statesContainer.appendChild(kickVoiceBtn);
-                }
-
-                if (userDataObj.isSharingScreen) {
-                    const liveBtn = document.createElement('button');
-                    liveBtn.className = 'voice-live-badge';
-                    liveBtn.innerHTML = 'YAYIN';
-                    liveBtn.onclick = (e) => {
-                        e.stopPropagation();
-                        if (typeof openStreamStage === 'function') openStreamStage(id, userDataObj.username || 'Kullanıcı');
-                        else watchScreenShare(id, userDataObj.username || 'Kullanıcı');
-                    };
-                    statesContainer.appendChild(liveBtn);
-                }
-
-                mainDiv.appendChild(circle); mainDiv.appendChild(nameSpan); mainDiv.appendChild(statesContainer);
-                li.appendChild(mainDiv);
-
-                if (id !== myPeerId && currentVoiceRoom === r) {
-                    const volDiv = document.createElement('div');
-                    volDiv.className = 'voice-volume-control';
-                    volDiv.style.display = openVolumes.has(id) ? 'block' : 'none';
-
-                    const lbl = document.createElement('div');
-                    lbl.textContent = '🔉 Kullanıcı Sesi';
-                    lbl.style.fontSize = '0.7rem'; lbl.style.color = '#b9bbbe'; lbl.style.marginBottom = '4px';
-
-                    const range = document.createElement('input');
-                    range.type = 'range'; range.min = 0; range.max = 1; range.step = 0.05;
-                    const existingAudio = document.getElementById('audio-' + id);
-                    const curVol = (userAudioVolumes[id] !== undefined)
-                        ? userAudioVolumes[id]
-                        : (existingAudio && existingAudio.dataset.joinHold !== '1' ? existingAudio.volume : 1);
-                    range.value = curVol;
-
-                    range.oninput = (e) => {
-                        const val = parseFloat(e.target.value);
-                        userAudioVolumes[id] = val;
-                        const au = document.getElementById('audio-' + id);
-                        if (au && au.dataset.joinHold !== '1') au.volume = val;
-                    };
-                    volDiv.appendChild(lbl); volDiv.appendChild(range); li.appendChild(volDiv);
-
-                    mainDiv.onclick = () => { volDiv.style.display = (volDiv.style.display === 'none') ? 'block' : 'none'; };
-                }
-                ul.appendChild(li);
-            }
-        }
+        if (ul) renderVoiceRoomList(ul, r, latestVoiceRoomsState[r]);
     }
 
-    if (currentVoiceRoom) {
-        checkAndHealVoice();
-        const roomPeers = voiceRoomsData[currentVoiceRoom] || {};
-        const sharer = Object.keys(roomPeers).find(pid => roomPeers[pid] && roomPeers[pid].isSharingScreen);
-        if (sharer && typeof ensureStreamStageForPeer === 'function') {
-            ensureStreamStageForPeer(sharer, roomPeers[sharer].username || 'Kullanıcı');
-        }
+    // Açık yayın sahnesindeki kişi yayını kestiyse sahneyi kapat
+    if (typeof clearStreamStageIfPeer === 'function' && currentVoiceRoom) {
+        const roomPeers = latestVoiceRoomsState[currentVoiceRoom] || {};
+        Object.keys(screenShareStreams).forEach(uid => {
+            if (!roomPeers[uid] || !roomPeers[uid].isSharingScreen) clearStreamStageIfPeer(uid);
+        });
     }
 });
 
-bottomLeaveVoiceBtn.addEventListener('click', () => disconnectVoiceRoom(true));
-function disconnectVoiceRoom(playSound = true) {
-    if (!currentVoiceRoom) return;
-    if (playSound) playVoiceLeaveSound();
-
-    stopScreenSharing();
-    screenShareStreams = {};
-
-    for (let id in voiceCalls) {
-        try { voiceCalls[id].close(); } catch(e) {}
+function renderVoiceRoomList(ul, r, roomData) {
+    const entries = Object.values(roomData || {}).sort((a, b) => (a.username || '').localeCompare(b.username || ''));
+    // Yalnızca mic/deaf değiştiyse listeyi yeniden çizme, ikonları yerinde güncelle
+    const sig = (amIAdmin ? 'A' : 'U') + '|' + (currentVoiceRoom === r ? 'in' : 'out') + '|' + myUserId + '|' +
+        entries.map(e => [e.userId, e.username || '', e.avatar ? e.avatar.length : 0, e.isSharingScreen ? 1 : 0, e.reconnecting ? 1 : 0].join(':')).join(',');
+    if (ul.dataset.sig === sig) {
+        for (const e of entries) {
+            const li = ul.querySelector('li[data-peer-id="' + CSS.escape(e.userId) + '"]');
+            if (!li) continue;
+            const mi = li.querySelector('.mic-state');
+            const di = li.querySelector('.deaf-state');
+            if (mi) mi.classList.toggle('strikethrough-icon', e.mic === false);
+            if (di) di.classList.toggle('strikethrough-icon', e.deaf === false);
+        }
+        return;
     }
-    voiceCalls = {};
+    const openVolumes = new Set();
+    ul.querySelectorAll('li[data-peer-id]').forEach(old => {
+        const v = old.querySelector('.voice-volume-control');
+        if (v && v.style.display === 'block') openVolumes.add(old.dataset.peerId);
+    });
+    ul.innerHTML = '';
+    ul.dataset.sig = sig;
 
-    if (localAudioStream) {
-        try {
-            localAudioStream.getTracks().forEach(t => t.stop());
-        } catch(e) {}
-        localAudioStream = null;
-        stopMonitor(myPeerId);
+    for (const e of entries) {
+        const id = e.userId;
+        const isMe = id === myUserId;
+        const li = document.createElement('li');
+        li.className = 'voice-user' + (e.reconnecting ? ' reconnecting' : '');
+        li.dataset.peerId = id;
+        if (e.reconnecting) li.title = 'Yeniden bağlanıyor…';
+
+        const mainDiv = document.createElement('div');
+        mainDiv.className = 'voice-user-info';
+
+        const circle = document.createElement('div');
+        circle.className = 'voice-avatar';
+        circle.id = 'voice-user-avatar-' + id;
+        if (e.avatar) {
+            circle.style.backgroundImage = `url("${e.avatar.replace(/"/g, '%22')}")`;
+            circle.style.backgroundSize = 'cover';
+        } else {
+            circle.textContent = (e.username || '?').charAt(0).toUpperCase();
+        }
+
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = e.username || (isMe ? myUsername : 'Kullanıcı');
+        nameSpan.style.flexGrow = '1';
+        nameSpan.style.fontWeight = '500';
+        if (isMe) nameSpan.style.color = '#fff';
+
+        const statesContainer = document.createElement('div');
+        statesContainer.className = 'voice-user-states';
+
+        const mIcon = document.createElement('div');
+        mIcon.className = (e.mic === false) ? 'state-icon mic-state strikethrough-icon' : 'state-icon mic-state';
+        mIcon.innerHTML = micSVG;
+        statesContainer.appendChild(mIcon);
+
+        const dIcon = document.createElement('div');
+        dIcon.className = (e.deaf === false) ? 'state-icon deaf-state strikethrough-icon' : 'state-icon deaf-state';
+        dIcon.innerHTML = headSVG;
+        statesContainer.appendChild(dIcon);
+
+        if (amIAdmin && !isMe) {
+            const kickVoiceBtn = document.createElement('button');
+            kickVoiceBtn.className = 'kick-voice-btn';
+            kickVoiceBtn.title = "Sesten At";
+            kickVoiceBtn.textContent = '×';
+            kickVoiceBtn.onclick = (ev) => {
+                ev.stopPropagation();
+                showCustomConfirm("Sesten At", `${e.username || "Kullanıcı"} adlı kişiyi sesten atmak istediğine emin misin?`, true, () => {
+                    socket.emit('kick-from-voice', id);
+                });
+            };
+            statesContainer.appendChild(kickVoiceBtn);
+        }
+
+        if (e.isSharingScreen) {
+            const liveBtn = document.createElement('button');
+            liveBtn.className = 'voice-live-badge';
+            liveBtn.textContent = 'YAYIN';
+            liveBtn.title = isMe ? 'Yayınını önizle' : 'Yayını izle';
+            liveBtn.onclick = (ev) => {
+                ev.stopPropagation();
+                if (currentVoiceRoom !== r) {
+                    showCustomAlert('Yayın', 'Yayını izlemek için önce bu ses kanalına katıl.');
+                    return;
+                }
+                if (typeof openStreamStage === 'function') openStreamStage(id, e.username || 'Kullanıcı');
+            };
+            statesContainer.appendChild(liveBtn);
+        }
+
+        mainDiv.appendChild(circle); mainDiv.appendChild(nameSpan); mainDiv.appendChild(statesContainer);
+        li.appendChild(mainDiv);
+
+        if (!isMe && currentVoiceRoom === r) {
+            const volDiv = document.createElement('div');
+            volDiv.className = 'voice-volume-control';
+            volDiv.style.display = openVolumes.has(id) ? 'block' : 'none';
+
+            const lbl = document.createElement('div');
+            lbl.textContent = '🔉 Kullanıcı sesi';
+            lbl.style.fontSize = '0.7rem'; lbl.style.color = '#b9bbbe'; lbl.style.marginBottom = '4px';
+
+            const range = document.createElement('input');
+            range.type = 'range'; range.min = 0; range.max = 1; range.step = 0.05;
+            range.value = savedPeerVolume(id);
+            range.oninput = (ev) => {
+                const val = parseFloat(ev.target.value);
+                userAudioVolumes[id] = val;
+                saveUserVolumes();
+                const au = document.getElementById('audio-' + id);
+                if (au) au.volume = val;
+            };
+            volDiv.appendChild(lbl); volDiv.appendChild(range); li.appendChild(volDiv);
+            mainDiv.onclick = () => { volDiv.style.display = (volDiv.style.display === 'none') ? 'block' : 'none'; };
+        }
+        ul.appendChild(li);
     }
-
-    socket.emit('join-voice-room', null);
-    lastSentVoiceState = null;
-    document.querySelectorAll('.voice-channel').forEach(c => c.classList.remove('active'));
-    voiceConnectionInfo.style.display = 'none';
-    currentVoiceRoom = null;
-    knownVoicePeers = new Set();
-    audibleVoicePeers = new Set();
-    joiningVoicePeers.clear();
-    gatedVoiceTimers.forEach(timer => clearTimeout(timer));
-    gatedVoiceTimers.clear();
-
-    try {
-        const audios = audioContainer.querySelectorAll('audio');
-        audios.forEach(ad => {
-            try {
-                ad.pause();
-                ad.srcObject = null;
-            } catch(e) {}
-            ad.remove();
-        });
-    } catch(e) {}
-    audioContainer.innerHTML = '';
 }
 
 // -----------------------------------------
-// Discord Tarzı Ses Efektleri (Giriş & Çıkış) - Ön Belleğe Alınmış Sıfır Gecikmeli Çalma
+// Uzak sesler
 // -----------------------------------------
-let lastJoinSoundTime = 0;
-let lastLeaveSoundTime = 0;
-
-const joinSoundAudio = new Audio('/sounds/voice-join.wav');
-joinSoundAudio.preload = 'auto';
-joinSoundAudio.volume = 0.55;
-
-const leaveSoundAudio = new Audio('/sounds/voice-leave.wav');
-leaveSoundAudio.preload = 'auto';
-leaveSoundAudio.volume = 0.50;
-
-function joinSoundCueSeconds() {
-    const duration = joinSoundAudio.duration;
-    if (duration && isFinite(duration) && duration > 0.2) {
-        return Math.min(JOIN_SOUND_CUE, duration - 0.05);
-    }
-    return JOIN_SOUND_CUE;
+try {
+    Object.assign(userAudioVolumes, JSON.parse(localStorage.getItem('loncaUserVolumes') || '{}'));
+} catch (e) {}
+function saveUserVolumes() {
+    try { localStorage.setItem('loncaUserVolumes', JSON.stringify(userAudioVolumes)); } catch (e) {}
+}
+function savedPeerVolume(userId) {
+    return (userAudioVolumes[userId] !== undefined) ? userAudioVolumes[userId] : 1.0;
 }
 
-function playJoinSoundFromCue() {
-    const start = () => {
-        const playPromise = joinSoundAudio.play();
-        if (playPromise !== undefined) {
-            playPromise.catch(() => {
-                joinChimeEndsAt = Math.max(joinChimeEndsAt, Date.now() + 900);
-                synthesizeDiscordChime(true);
-            });
-        }
-    };
-
-    if (joinSoundAudio.readyState < 1) {
-        joinSoundAudio.addEventListener('loadedmetadata', () => playJoinSoundFromCue(), { once: true });
-        return;
-    }
-
-    const cue = joinSoundCueSeconds();
-    if (Math.abs(joinSoundAudio.currentTime - cue) < 0.03) {
-        start();
-        return;
-    }
-
-    const onSeeked = () => {
-        joinSoundAudio.removeEventListener('seeked', onSeeked);
-        start();
-    };
-    joinSoundAudio.addEventListener('seeked', onSeeked);
-    try {
-        joinSoundAudio.currentTime = cue;
-    } catch (e) {
-        joinSoundAudio.removeEventListener('seeked', onSeeked);
-        start();
-    }
-}
-
-function playVoiceJoinSound() {
-    if (isDeafened) return false;
-    const now = Date.now();
-    // Zil hâlâ çalıyorsa baştan başlatma; yeni katılan aynı zilin bitmesini bekler.
-    if (now < joinChimeEndsAt) return true;
-    if (now - lastJoinSoundTime < 450) return true;
-    lastJoinSoundTime = now;
-    joinChimeEndsAt = now + JOIN_CHIME_MS;
-
-    try {
-        playJoinSoundFromCue();
-    } catch (e) {
-        joinChimeEndsAt = Date.now() + 900;
-        synthesizeDiscordChime(true);
-    }
-    return true;
-}
-
-function savedPeerVolume(peerId) {
-    return (userAudioVolumes[peerId] !== undefined) ? userAudioVolumes[peerId] : 1.0;
-}
-
-function clearJoinHold(peerId) {
-    joiningVoicePeers.delete(peerId);
-    audibleVoicePeers.delete(peerId);
-    if (gatedVoiceTimers.has(peerId)) {
-        clearTimeout(gatedVoiceTimers.get(peerId));
-        gatedVoiceTimers.delete(peerId);
-    }
-}
-
-function releaseVoiceAfterJoin(peerId, alreadyPresent) {
-    if (gatedVoiceTimers.has(peerId)) {
-        clearTimeout(gatedVoiceTimers.get(peerId));
-        gatedVoiceTimers.delete(peerId);
-    }
-    joiningVoicePeers.delete(peerId);
-    if (alreadyPresent || peerId) audibleVoicePeers.add(peerId);
-
-    const ad = document.getElementById('audio-' + peerId);
-    if (!ad) return;
-    delete ad.dataset.joinHold;
-    ad.volume = savedPeerVolume(peerId);
-    ad.muted = isDeafened;
-    const playPromise = ad.play();
-    if (playPromise !== undefined) playPromise.catch(() => {});
-}
-
-function scheduleJoinRelease(peerId) {
-    if (gatedVoiceTimers.has(peerId)) clearTimeout(gatedVoiceTimers.get(peerId));
-    const wait = Math.max(0, joinChimeEndsAt - Date.now());
-    const timer = setTimeout(() => {
-        gatedVoiceTimers.delete(peerId);
-        if (Date.now() + 20 < joinChimeEndsAt) {
-            scheduleJoinRelease(peerId);
-            return;
-        }
-        if (!joiningVoicePeers.has(peerId) && audibleVoicePeers.has(peerId)) return;
-        releaseVoiceAfterJoin(peerId, false);
-    }, wait);
-    gatedVoiceTimers.set(peerId, timer);
-}
-
-function holdRemoteElement(ad) {
-    ad.dataset.joinHold = '1';
-    ad.muted = true;
-    ad.volume = 0;
-}
-
-// Yeni katılanın sesi, giriş zili duyulmadan hoparlöre verilmez.
-function holdVoiceForJoinChime(peerId) {
-    if (!peerId || peerId === myPeerId || audibleVoicePeers.has(peerId)) return;
-    joiningVoicePeers.add(peerId);
-    playVoiceJoinSound();
-    const ad = document.getElementById('audio-' + peerId);
-    if (ad) holdRemoteElement(ad);
-    scheduleJoinRelease(peerId);
-}
-
-function playVoiceLeaveSound() {
-    if (isDeafened) return;
-    const now = Date.now();
-    if (now - lastLeaveSoundTime < 450) return;
-    lastLeaveSoundTime = now;
-
-    try {
-        leaveSoundAudio.currentTime = 0;
-        const playPromise = leaveSoundAudio.play();
-        if (playPromise !== undefined) {
-            playPromise.catch(() => {
-                synthesizeDiscordChime(false);
-            });
-        }
-    } catch (e) {
-        synthesizeDiscordChime(false);
-    }
-}
-
-function synthesizeDiscordChime(isJoin) {
-    try {
-        initAudioContext();
-        if (!audioContext) return;
-        if (audioContext.state === 'suspended') {
-            audioContext.resume();
-        }
-
-        const now = audioContext.currentTime;
-        const f1 = isJoin ? 493.88 : 659.25; // B4 / E5
-        const f2 = isJoin ? 659.25 : 493.88; // E5 / B4
-
-        playChimeTone(audioContext, f1, now, 0.12, 0.28, 0.35);
-        playChimeTone(audioContext, f2, now + 0.105, 0.35, 0.40, 0.40);
-    } catch (e) {
-        console.warn('Audio chime error:', e);
-    }
-}
-
-function playChimeTone(ac, freq, startTime, duration, decayTime, gainVal) {
-    const osc = ac.createOscillator();
-    const gain = ac.createGain();
-    const oscH = ac.createOscillator();
-    const gainH = ac.createGain();
-
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(freq, startTime);
-
-    // 2. harmonik ile yumuşak zil/marimba tınısı
-    oscH.type = 'sine';
-    oscH.frequency.setValueAtTime(freq * 2, startTime);
-
-    gain.gain.setValueAtTime(0.0001, startTime);
-    gain.gain.exponentialRampToValueAtTime(gainVal, startTime + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration + decayTime);
-
-    gainH.gain.setValueAtTime(0.0001, startTime);
-    gainH.gain.exponentialRampToValueAtTime(gainVal * 0.18, startTime + 0.008);
-    gainH.gain.exponentialRampToValueAtTime(0.0001, startTime + (duration + decayTime) * 0.7);
-
-    osc.connect(gain);
-    gain.connect(ac.destination);
-    oscH.connect(gainH);
-    gainH.connect(ac.destination);
-
-    osc.start(startTime);
-    osc.stop(startTime + duration + decayTime + 0.05);
-    oscH.start(startTime);
-    oscH.stop(startTime + duration + decayTime + 0.05);
-}
-
-function playRemoteAudio(stream, peerId) {
+function playRemoteAudio(stream, userId) {
     if (!stream) return;
-    let ad = document.getElementById('audio-' + peerId);
+    let ad = document.getElementById('audio-' + userId);
     if (!ad) {
         ad = document.createElement('audio');
-        ad.id = 'audio-' + peerId;
+        ad.id = 'audio-' + userId;
         ad.autoplay = true;
         ad.playsInline = true;
         audioContainer.appendChild(ad);
     }
-    const holdForJoin = joiningVoicePeers.has(peerId) || !audibleVoicePeers.has(peerId);
-    if (holdForJoin) {
-        if (!audibleVoicePeers.has(peerId)) joiningVoicePeers.add(peerId);
-        // Akış bağlanmadan önce kıs; aksi halde zilden önce ses kaçar.
-        holdRemoteElement(ad);
-        playVoiceJoinSound();
-        scheduleJoinRelease(peerId);
-    } else {
-        delete ad.dataset.joinHold;
-        ad.volume = savedPeerVolume(peerId);
-        ad.muted = isDeafened;
-    }
+    ad.volume = savedPeerVolume(userId);
+    ad.muted = isDeafened;
     if (ad.srcObject !== stream) {
         ad.srcObject = stream;
+        stopMonitor(userId);
+        monitorSpeech(stream, userId);
     }
-
-    // Uzaktaki ses izlerinin açık ve çalışır olduğundan emin ol
-    try {
-        stream.getAudioTracks().forEach(t => { t.enabled = true; });
-    } catch(e) {}
-
-    // Doğrudan play() çağır ve tarayıcı autoplay kısıtlamalarını ele al
-    const playPromise = ad.play();
-    if (playPromise !== undefined) {
-        playPromise.catch(err => {
-            console.warn(`[Audio Autoplay] audio-${peerId} otomatik oynatma kısıtlandı:`, err ? err.message : err);
+    const p = ad.play();
+    if (p !== undefined) {
+        p.catch(err => {
+            console.warn(`[Ses] Otomatik oynatma engellendi (${userId}):`, err && err.message);
             showAudioAutoplayBanner();
         });
     }
 }
 
-function removeRemoteAudio(peerId) {
-    const ad = document.getElementById('audio-' + peerId);
+function removeRemoteAudio(userId) {
+    const ad = document.getElementById('audio-' + userId);
     if (ad) {
-        try {
-            ad.pause();
-            ad.srcObject = null;
-        } catch(e) {}
+        try { ad.pause(); ad.srcObject = null; } catch (e) {}
         ad.remove();
     }
 }
 
+// Sekmeye dönünce duraklamış sesleri yeniden başlat
+function resumeVoicePlayback() {
+    if (audioContext && audioContext.state === 'suspended') audioContext.resume().catch(() => {});
+    audioContainer.querySelectorAll('audio').forEach(ad => { if (ad.paused) ad.play().catch(() => {}); });
+}
+window.addEventListener('focus', resumeVoicePlayback);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') resumeVoicePlayback(); });
+
 // -----------------------------------------
-// VAD (Voice Activity Detection)
+// Giriş / çıkış ses efektleri (Web Audio ile önceden çözülmüş, sessiz başlangıcı kırpılmış)
+// -----------------------------------------
+const voiceSounds = (() => {
+    const files = { join: '/sounds/voice-join.wav', leave: '/sounds/voice-leave.wav' };
+    const volumes = { join: 0.55, leave: 0.5 };
+    const buffers = {};
+    const loading = {};
+    const lastPlayed = {};
+
+    function trimSilence(ctx, buf) {
+        const threshold = 0.01;
+        let start = buf.length;
+        for (let c = 0; c < buf.numberOfChannels; c++) {
+            const data = buf.getChannelData(c);
+            for (let i = 0; i < data.length; i++) {
+                if (Math.abs(data[i]) > threshold) { if (i < start) start = i; break; }
+            }
+        }
+        if (start >= buf.length || start < buf.sampleRate * 0.02) return buf;
+        start = Math.max(0, start - Math.floor(buf.sampleRate * 0.01));
+        const out = ctx.createBuffer(buf.numberOfChannels, buf.length - start, buf.sampleRate);
+        for (let c = 0; c < buf.numberOfChannels; c++) out.copyToChannel(buf.getChannelData(c).subarray(start), c);
+        return out;
+    }
+
+    function load(name) {
+        if (buffers[name] || loading[name] || !audioContext) return loading[name];
+        loading[name] = fetch(files[name])
+            .then(r => r.arrayBuffer())
+            .then(ab => audioContext.decodeAudioData(ab))
+            .then(buf => { buffers[name] = trimSilence(audioContext, buf); })
+            .catch(err => { console.warn('[Ses efekti] yüklenemedi:', name, err && err.message); })
+            .finally(() => { delete loading[name]; });
+        return loading[name];
+    }
+
+    function preload() {
+        initAudioContext();
+        load('join');
+        load('leave');
+    }
+
+    async function play(name) {
+        if (isDeafened) return;
+        const now = Date.now();
+        if (lastPlayed[name] && now - lastPlayed[name] < 250) return;
+        lastPlayed[name] = now;
+        initAudioContext();
+        if (!audioContext) return;
+        try { if (audioContext.state === 'suspended') await audioContext.resume(); } catch (e) {}
+        if (!buffers[name]) await load(name);
+        const buf = buffers[name];
+        if (!buf) { synthesizeChime(name === 'join'); return; }
+        const src = audioContext.createBufferSource();
+        const gain = audioContext.createGain();
+        gain.gain.value = volumes[name];
+        src.buffer = buf;
+        src.connect(gain).connect(audioContext.destination);
+        src.start();
+    }
+
+    return { preload, play };
+})();
+window.voiceSounds = voiceSounds;
+
+function synthesizeChime(isJoin) {
+    try {
+        initAudioContext();
+        if (!audioContext) return;
+        const t = audioContext.currentTime;
+        const f1 = isJoin ? 493.88 : 659.25;
+        const f2 = isJoin ? 659.25 : 493.88;
+        playChimeTone(audioContext, f1, t, 0.12, 0.28, 0.35);
+        playChimeTone(audioContext, f2, t + 0.105, 0.35, 0.40, 0.40);
+    } catch (e) {}
+}
+
+function playChimeTone(ac, freq, startTime, duration, decayTime, gainVal) {
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, startTime);
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.exponentialRampToValueAtTime(gainVal, startTime + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration + decayTime);
+    osc.connect(gain);
+    gain.connect(ac.destination);
+    osc.start(startTime);
+    osc.stop(startTime + duration + decayTime + 0.05);
+}
+
+// İlk kullanıcı etkileşiminde efektleri önceden yükle
+['pointerdown', 'keydown'].forEach(ev => window.addEventListener(ev, () => voiceSounds.preload(), { once: true, passive: true }));
+
+// -----------------------------------------
+// Konuşma algılama (konuşan kişinin halkası)
 // -----------------------------------------
 function initAudioContext() {
     if (!audioContext) {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        try {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        } catch (e) { return; }
         checkSpeechLooped();
     }
-    if (audioContext && audioContext.state === 'suspended') audioContext.resume();
+    if (audioContext && audioContext.state === 'suspended') audioContext.resume().catch(() => {});
 }
-function monitorSpeech(stream, peerId) {
-    if (!stream) return;
+
+function monitorSpeech(stream, id) {
+    if (!stream || !stream.getAudioTracks().length) return;
     initAudioContext();
+    if (!audioContext) return;
     try {
         const source = audioContext.createMediaStreamSource(stream);
-        const analyser = audioContext.createAnalyser(); analyser.fftSize = 512;
+        const analyser = audioContext.createAnalyser();
+        analyser.fftSize = 512;
         source.connect(analyser);
-        analysers[peerId] = analyser;
+        analysers[id] = { analyser, source, data: new Uint8Array(analyser.frequencyBinCount) };
     } catch (e) { }
 }
-function stopMonitor(peerId) {
-    if (analysers[peerId]) { analysers[peerId].disconnect?.(); delete analysers[peerId]; }
+
+function stopMonitor(id) {
+    const a = analysers[id];
+    if (!a) return;
+    try { a.source.disconnect(); } catch (e) {}
+    delete analysers[id];
 }
-function checkSpeechLooped() {
+
+let lastSpeechCheck = 0;
+function checkSpeechLooped(ts) {
     requestAnimationFrame(checkSpeechLooped);
-    if (!audioContext) return;
-    for (let id in analysers) {
-        const analyser = analysers[id];
-        const dataArray = new Uint8Array(analyser.frequencyBinCount);
-        analyser.getByteFrequencyData(dataArray);
+    if (!audioContext || (ts && ts - lastSpeechCheck < 66)) return; // ~15 fps yeterli
+    lastSpeechCheck = ts || 0;
+    const myMicOn = currentHardwareState().mic;
+    for (const id in analysers) {
+        const { analyser, data } = analysers[id];
+        analyser.getByteFrequencyData(data);
         let sum = 0;
-        for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-        let average = sum / dataArray.length;
+        for (let i = 0; i < data.length; i++) sum += data[i];
+        let average = sum / data.length;
+        if (id === myUserId && !myMicOn) average = 0;
+        const speaking = average > 10;
 
-        if (id === myPeerId && isMicMuted) average = 0;
-
+        if (id === myUserId) {
+            const myAv = document.getElementById('my-avatar');
+            if (myAv) myAv.classList.toggle('speaking', speaking);
+        }
         const circle = document.getElementById('voice-user-avatar-' + id);
-        const myAv = document.getElementById('my-avatar');
-
-        if (id === myPeerId && myAv) {
-            if (average > 10) myAv.classList.add('speaking');
-            else myAv.classList.remove('speaking');
-        }
-
-        if (circle) {
-            if (average > 10) circle.classList.add('speaking');
-            else circle.classList.remove('speaking');
-        }
-
-        const callCard = document.getElementById(id === myPeerId ? 'wrapper-local' : 'wrapper-' + id);
-        if (callCard) {
-            if (average > 10) callCard.classList.add('speaking');
-            else callCard.classList.remove('speaking');
-        }
+        if (circle) circle.classList.toggle('speaking', speaking);
+        const callCard = document.getElementById(id === 'local' ? 'wrapper-local' : 'wrapper-' + id);
+        if (callCard) callCard.classList.toggle('speaking', speaking);
     }
 }
-
 // -----------------------------------------
 // VİDEO MODAL
 // -----------------------------------------
@@ -3196,7 +2868,7 @@ function endPrivateCall() {
         privateCall.close(); 
         privateCall = null; 
     }
-    stopMonitor(myPeerId);
+    stopMonitor('local');
     if (localVideoStream) { 
         localVideoStream.getTracks().forEach(t => t.stop()); 
         localVideoStream = null; 
@@ -3459,11 +3131,6 @@ socket.on('message-deleted', (msgId) => {
     updatePinnedMessagesBanner();
 });
 
-socket.on('kicked-from-voice', () => {
-    disconnectVoiceRoom();
-    showCustomAlert("Sesten Atıldınız", "Bir yönetici tarafından sesli kanaldan atıldınız.");
-});
-
 socket.on('kicked-from-server', () => {
     localStorage.setItem('kickedFromServerAlert', 'true');
     clearSession();
@@ -3551,8 +3218,21 @@ document.getElementById('view-pins-btn').addEventListener('click', () => {
             div.style.border = '1px solid rgba(255, 255, 255, 0.05)';
             
             const infoDiv = document.createElement('div');
-            let imgHtml = msg.image ? `<br><img src="${msg.image}" style="max-width:120px; max-height:80px; border-radius:4px; margin-top:4px; cursor:pointer; display:block;" onclick="openImageLightbox('${msg.image}')">` : '';
-            infoDiv.innerHTML = `<strong style="color:#fff;">${msg.sender}:</strong> <span style="color:#dbdee1;">${msg.text || ''}</span>${imgHtml}`;
+            const senderEl = document.createElement('strong');
+            senderEl.style.color = '#fff';
+            senderEl.textContent = (msg.sender || '') + ': ';
+            const textEl = document.createElement('span');
+            textEl.style.color = '#dbdee1';
+            textEl.textContent = msg.text || '';
+            infoDiv.appendChild(senderEl);
+            infoDiv.appendChild(textEl);
+            if (msg.image) {
+                const img = document.createElement('img');
+                img.src = msg.image;
+                img.style.cssText = 'max-width:120px; max-height:80px; border-radius:4px; margin-top:4px; cursor:pointer; display:block;';
+                img.onclick = () => openImageLightbox(msg.image);
+                infoDiv.appendChild(img);
+            }
             div.appendChild(infoDiv);
             
             const unpinBtn = document.createElement('button');
@@ -3581,31 +3261,20 @@ document.getElementById('close-pins-modal-btn').addEventListener('click', () => 
     document.getElementById('pinned-messages-modal').style.display = 'none';
 });
 
-socket.on('screen-share-requested', ({ requesterPeerId }) => {
-    if (localScreenStream) {
-        const call = peer.call(requesterPeerId, localScreenStream, { metadata: { type: 'screen-share' } });
-        screenShareCalls[requesterPeerId] = call;
-    }
-});
-
-// Screen Share Helper Functions
-// Screen Share Helper Functions
+// Ekran yayınını durdur (yalnızca biz yayın yapıyorsak)
 function stopScreenSharing() {
+    const wasSharing = !!localScreenStream;
+    if (window.voice) voice.stopScreen();
     if (localScreenStream) {
-        localScreenStream.getTracks().forEach(t => t.stop());
+        localScreenStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
         localScreenStream = null;
     }
     const modal = document.getElementById('screen-watch-modal');
-    if (modal && modal.style.display === 'flex' && modal.dataset.watchingPeerId === myPeerId) {
+    if (modal && modal.style.display === 'flex' && modal.dataset.watchingPeerId === myUserId) {
         closeScreenWatchModal();
     }
-    if (typeof clearStreamStageIfPeer === 'function') clearStreamStageIfPeer(myPeerId);
-    if (typeof stopStreamRecording === 'function') stopStreamRecording();
-    for (let pId in screenShareCalls) {
-        try { screenShareCalls[pId].close(); } catch (e) {}
-    }
-    screenShareCalls = {};
-    socket.emit('stop-screen-share');
+    if (typeof clearStreamStageIfPeer === 'function') clearStreamStageIfPeer(myUserId);
+    if (wasSharing) socket.emit('stop-screen-share');
     const bBtn = document.getElementById('bottom-share-screen');
     if (bBtn) bBtn.classList.remove('strikethrough-icon');
 }
@@ -3729,31 +3398,40 @@ if (screenShareStartBtn) {
         else if (resolution === "720") { width = 1280; height = 720; }
         else { width = 1920; height = 1080; }
         
+        const fpsNum = parseInt(fps, 10) || 30;
         const constraints = {
             video: {
-                width: { max: width },
-                height: { max: height },
-                frameRate: { max: parseInt(fps) }
+                width: { ideal: width, max: width },
+                height: { ideal: height, max: height },
+                frameRate: { ideal: fpsNum, max: fpsNum }
             },
-            audio: true
+            // Sekme / sistem sesi (tarayıcı destekliyorsa); kendi sesimiz yankı yapmasın
+            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false },
+            systemAudio: 'include',
+            selfBrowserSurface: 'exclude',
+            surfaceSwitching: 'include'
         };
-        
+
+        // Çözünürlük ve kare hızına göre bit hızı (izleyen başına)
+        const BITRATES = { 360: 600000, 480: 1000000, 720: 2500000, 1080: 4500000 };
+        let maxBitrate = BITRATES[resolution] || 2500000;
+        if (fpsNum >= 50) maxBitrate = Math.round(maxBitrate * 1.5);
+        const preset = { maxBitrate, maxFramerate: fpsNum, hint: fpsNum >= 50 ? 'motion' : 'detail' };
+
         try {
-            localScreenStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+            const stream = await navigator.mediaDevices.getDisplayMedia(constraints);
+            if (!currentVoiceRoom) { stream.getTracks().forEach(t => t.stop()); return; }
+            localScreenStream = stream;
+            await voice.startScreen(stream, preset);
             if (bottomShareScreenBtn) bottomShareScreenBtn.classList.add('strikethrough-icon');
             socket.emit('start-screen-share');
 
-            if (typeof openStreamStage === 'function') openStreamStage(myPeerId, myUsername || 'Sen', localScreenStream);
-            
-            for (let peerId in voiceCalls) {
-                const call = peer.call(peerId, localScreenStream, { metadata: { type: 'screen-share' } });
-                screenShareCalls[peerId] = call;
-            }
-            
-            localScreenStream.getVideoTracks()[0].onended = () => {
-                stopScreenSharing();
-            };
+            if (typeof openStreamStage === 'function') openStreamStage(myUserId, myUsername || 'Sen', localScreenStream);
+
+            const vt = localScreenStream.getVideoTracks()[0];
+            if (vt) vt.addEventListener('ended', () => stopScreenSharing());
         } catch (err) {
+            if (err && err.name === 'NotAllowedError') return; // kullanıcı vazgeçti
             showCustomAlert("Hata", "Ekran paylaşımı başlatılamadı.");
         }
     });
@@ -3925,7 +3603,7 @@ function renderServerChannels(server) {
         server.channels.text.forEach(ch => {
             const li = document.createElement('li');
             const roomName = `serverChannel_${server.id}_${ch}`;
-            li.className = `channel text-channel ${roomName === socket.textRoom ? 'active' : ''}`;
+            li.className = `channel text-channel ${roomName === canonicalTextRoom(currentTextRoom) ? 'active' : ''}`;
             li.dataset.room = roomName;
 
             let deleteBtn = '';
@@ -4252,7 +3930,7 @@ async function initiatePrivateCall(targetPeerId, targetUsername) {
         privateCall = call;
         openVideoModal();
         addVideoStream(localVideoStream, 'local', 'Sen');
-        monitorSpeech(localVideoStream, myPeerId);
+        monitorSpeech(localVideoStream, 'local');
         
         call.on('stream', userStream => {
             optimizeVoiceCall(call);
@@ -4898,7 +4576,7 @@ socket.on('friend-update', () => {
 });
 
 socket.on('dm-received', (data) => {
-    if (socket.textRoom !== data.roomId) {
+    if (canonicalTextRoom(currentTextRoom) !== data.roomId) {
         const dmItem = document.querySelector(`.dm-conversations-item[data-id="${data.senderId}"]`);
         if (dmItem) {
             dmItem.classList.add('unread');

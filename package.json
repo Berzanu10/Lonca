@@ -1,7 +1,7 @@
 {
   "name": "lonca",
   "version": "1.0.0",
-  "description": "Özel mini-Discord web uygulaması (Chat ve P2P Görüntülü Görüşme)",
+  "description": "Lonca: arkadaşlar için tarayıcıdan sesli sohbet, yazışma ve ekran yayını",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
@@ -9,9 +9,12 @@
   "dependencies": {
     "express": "^4.18.2",
     "mongodb": "^7.6.0",
-    "mongoose": "^9.10.2",
     "nodemailer": "^9.0.0",
     "peer": "^1.0.2",
-    "socket.io": "^4.7.4"
+    "socket.io": "^4.7.4",
+    "ws": "^8.21.3"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

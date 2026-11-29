@@ -8,6 +8,7 @@ const express = require('express');
 const { Server } = require('socket.io');
 const { MongoClient } = require('mongodb');
 const { ExpressPeerServer } = require('peer');
+const { WebSocketServer } = require('ws');
 
 const { IS_PRODUCTION, JWT_SECRET_IS_EPHEMERAL } = require('./lib/security');
 const { Store } = require('./lib/store');
@@ -78,14 +79,27 @@ async function main() {
    });
    const realtime = setupRealtime(io, { store, messages });
 
+   // PeerJS'in WebSocket sunucusu varsayılan olarak HTTP sunucusunun TÜM upgrade
+   // isteklerini dinler ve kendi yolu dışındakileri 400 ile keser; bu da Socket.io'nun
+   // WebSocket bağlantısını bozar (istemci kırılgan polling moduna düşer). Bu yüzden
+   // PeerJS'e yalnızca /peerjs yolundaki upgrade istekleri elle yönlendirilir.
+   let peerWss = null;
    const peerServer = ExpressPeerServer(server, {
       debug: false,
       path: '/',
       alive_timeout: 60000,
-      corsOptions: { origin: (origin, cb) => cb(null, isOriginAllowed(origin, null)) }
+      corsOptions: { origin: (origin, cb) => cb(null, isOriginAllowed(origin, null)) },
+      createWebSocketServer: (options) => {
+         peerWss = new WebSocketServer({ noServer: true, path: options.path });
+         return peerWss;
+      }
    });
    peerServer.on('error', err => console.warn('[PeerServer]', err && err.message));
    app.use('/peerjs', peerServer);
+   server.on('upgrade', (req, socket, head) => {
+      if (!peerWss || !req.url || !req.url.startsWith('/peerjs/')) return;
+      peerWss.handleUpgrade(req, socket, head, ws => peerWss.emit('connection', ws, req));
+   });
 
    app.use(express.json({ limit: '1mb' }));
    app.use(express.urlencoded({ extended: true, limit: '1mb' }));
