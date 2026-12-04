@@ -94,10 +94,17 @@ let prevMicMuted = false;
 // izin penceresini açmadan isteği reddeder.
 const AUDIO_SETTINGS_KEY = 'loncaAudioSettings';
 function loadAudioSettings() {
-    const defaults = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, deviceId: '' };
+    // Otomatik kazanç kapalı başlar: Chrome'un AGC'si Windows'ta sistemin
+    // mikrofon seviyesini kendisi düşürüp konuşanın sesini kısabiliyor.
+    const defaults = { echoCancellation: true, noiseSuppression: true, autoGainControl: false, deviceId: '', v: 2 };
     try {
         const raw = localStorage.getItem(AUDIO_SETTINGS_KEY);
-        if (raw) return Object.assign(defaults, JSON.parse(raw));
+        if (raw) {
+            const saved = JSON.parse(raw);
+            // Eski kayıtlarda AGC varsayılan olarak açıktı; bir kez kapat.
+            if (!saved.v) { saved.autoGainControl = false; saved.v = 2; }
+            return Object.assign(defaults, saved);
+        }
     } catch (e) {}
     return defaults;
 }
@@ -160,7 +167,15 @@ async function getVoiceStream() {
         throw err;
     }
 
-    const micRequest = audioSettings.deviceId ? { deviceId: { ideal: audioSettings.deviceId } } : true;
+    // Ses işleme ayarları ilk istekte verilmeli; Chrome bunları sonradan
+    // applyConstraints ile her zaman değiştirmiyor. "ideal" değerler izin
+    // penceresini engellemez.
+    const micRequest = {
+        echoCancellation: { ideal: !!audioSettings.echoCancellation },
+        noiseSuppression: { ideal: !!audioSettings.noiseSuppression },
+        autoGainControl: { ideal: !!audioSettings.autoGainControl }
+    };
+    if (audioSettings.deviceId) micRequest.deviceId = { ideal: audioSettings.deviceId };
     const stream = await navigator.mediaDevices.getUserMedia({ audio: micRequest, video: false });
     rememberMicGrant();
 
