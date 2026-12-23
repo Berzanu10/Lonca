@@ -539,40 +539,44 @@ let isAuthenticated = false;
 let authCheckFinished = false;
 let googleAuthInitialized = false;
 
+// Kendi adımızı/fotoğrafımızı hafızada, localStorage'da ve sol alttaki kartta güncelle
+function applyMyProfile(user) {
+    myUsername = user.username;
+    myAvatar = user.avatar || '';
+    localStorage.setItem('username', myUsername);
+    localStorage.setItem('avatar', myAvatar);
+    localStorage.setItem('bio', user.bio || '');
+
+    if (displayMyUsername) displayMyUsername.textContent = myUsername;
+    const myAv = document.getElementById('my-avatar');
+    if (!myAv) return;
+    if (myAvatar) {
+        myAv.style.backgroundImage = `url(${myAvatar})`;
+        myAv.style.backgroundSize = 'cover';
+        myAv.style.color = 'transparent';
+        myAv.textContent = '';
+    } else {
+        myAv.style.backgroundImage = '';
+        myAv.style.color = '';
+        myAv.textContent = myUsername.charAt(0).toUpperCase();
+    }
+}
+
 function handleLoginSuccess(data, skipPeerInit) {
     isAuthenticated = true;
     // One Tap bildirimi daha önce sıraya alınmış olsa bile oturum açılmışken
     // gösterilmesin. Bu, ekran görüntüsündeki sağ üst bildirimi kapatır.
     if (window.google?.accounts?.id) google.accounts.id.cancel();
-    myUsername = data.user.username;
     myUserId = data.user.id;
-    myAvatar = data.user.avatar || '';
     amIAdmin = data.user.isAdmin;
 
     if (data.token) {
         localStorage.setItem('sessionToken', data.token);
     }
-    localStorage.setItem('username', myUsername);
     localStorage.setItem('userId', myUserId);
-    localStorage.setItem('avatar', myAvatar);
-    localStorage.setItem('bio', data.user.bio || '');
     // Asıl oturum, sunucunun yazdığı HttpOnly çerezde tutulur. Bu sayede
     // tarayıcı kapatılıp açılsa veya localStorage temizlense bile devam eder.
-
-    if (displayMyUsername) displayMyUsername.textContent = myUsername;
-    const myAv = document.getElementById('my-avatar');
-    if (myAv) {
-        if (myAvatar) {
-            myAv.style.backgroundImage = `url(${myAvatar})`;
-            myAv.style.backgroundSize = 'cover';
-            myAv.style.color = 'transparent';
-            myAv.textContent = '';
-        } else {
-            myAv.style.backgroundImage = '';
-            myAv.style.color = '';
-            myAv.textContent = myUsername.charAt(0).toUpperCase();
-        }
-    }
+    applyMyProfile(data.user);
 
     if (loginScreenWrapper) loginScreenWrapper.style.display = 'none';
     if (appContainer) appContainer.style.display = 'flex';
@@ -1152,8 +1156,7 @@ if (profileCloseBtn) {
             handleCloseAttempt();
             return;
         }
-        profileModal.style.display = 'none';
-        if (modalAvatarPreview) delete modalAvatarPreview.dataset.tempAvatar;
+        closeProfileModal();
     });
 }
 
@@ -1244,6 +1247,17 @@ if (profileLogoutBtn) {
     });
 }
 
+function closeProfileModal() {
+    profileModal.style.display = 'none';
+    isProfileModalForced = false;
+    if (modalAvatarPreview) delete modalAvatarPreview.dataset.tempAvatar;
+    // İlk girişte profil tamamlanana kadar ertelenen bağlantı
+    if (isAuthenticated && !peerInitialized) {
+        peerInitialized = true;
+        initializePeer();
+    }
+}
+
 if (profileSaveBtn) {
     profileSaveBtn.addEventListener('click', () => {
         const newName = profileUsernameInput.value.trim();
@@ -1259,6 +1273,12 @@ if (profileSaveBtn) {
         const avatarData = (modalAvatarPreview && modalAvatarPreview.dataset.tempAvatar) ? modalAvatarPreview.dataset.tempAvatar : myAvatar;
         const bioInput = document.getElementById('profile-bio-input');
         const bioData = bioInput ? bioInput.value.trim() : '';
+
+        // Ses ayarları değiştikleri anda uygulanır; profil aynıysa sunucuya gidecek bir şey yok
+        if (newName === myUsername && avatarData === myAvatar && bioData === (localStorage.getItem('bio') || '')) {
+            closeProfileModal();
+            return;
+        }
 
         const sessionToken = localStorage.getItem('sessionToken');
 
@@ -1277,33 +1297,10 @@ if (profileSaveBtn) {
         .then(r => r.json())
         .then(data => {
             if (data.success) {
-                localStorage.setItem('username', data.user.username);
-                localStorage.setItem('avatar', data.user.avatar || '');
-                localStorage.setItem('bio', data.user.bio || '');
                 localStorage.removeItem('adminToken');
-                profileModal.style.display = 'none';
-                if (currentVoiceRoom) {
-                    // Sesli odadayken sayfayı yenileme: bağlantı kopmasın, değerleri yerinde güncelle
-                    myUsername = data.user.username;
-                    myAvatar = data.user.avatar || '';
-                    if (displayMyUsername) displayMyUsername.textContent = myUsername;
-                    const myAvEl = document.getElementById('my-avatar');
-                    if (myAvEl) {
-                        if (myAvatar) {
-                            myAvEl.style.backgroundImage = `url(${myAvatar})`;
-                            myAvEl.style.backgroundSize = 'cover';
-                            myAvEl.style.color = 'transparent';
-                            myAvEl.textContent = '';
-                        } else {
-                            myAvEl.style.backgroundImage = '';
-                            myAvEl.textContent = (myUsername || '?').charAt(0).toUpperCase();
-                            myAvEl.style.color = '';
-                        }
-                    }
-                    socket.emit('register', myPeerId, myUsername, myUserId, myAvatar, myAdminToken, localStorage.getItem('sessionToken'));
-                } else {
-                    location.reload();
-                }
+                // Sayfa yenilenmez: sunucu yeni adı/fotoğrafı herkese kendisi duyurur
+                applyMyProfile(data.user);
+                closeProfileModal();
             } else {
                 showCustomAlert("Hata", data.error || "Profil güncellenemedi.");
             }
