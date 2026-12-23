@@ -557,6 +557,13 @@
                      <span>Mikrofon aç/kapa tuşu</span>
                      <button type="button" id="setting-mute-key" class="keybind-btn">M</button>
                   </label>
+                  <div id="global-keys-block" style="display: none;">
+                     <label class="voice-settings-row">
+                        <span>Tuşlar oyundayken de çalışsın</span>
+                        <input type="checkbox" id="setting-global-keys">
+                     </label>
+                     <p id="global-keys-status" class="voice-settings-hint global-keys-status" role="status"></p>
+                  </div>
                   <label class="voice-settings-row">
                      <span>Mikrofon</span>
                      <select id="setting-mic-device" class="voice-settings-select"><option value="">Sistem varsayılanı</option></select>
@@ -980,6 +987,7 @@
 
       <script src="voice-engine.js"></script>
       <script src="script.js"></script>
+      <script src="global-keys.js"></script>
       <script src="lonca-features.js"></script>
 </body>
 

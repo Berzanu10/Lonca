@@ -13,6 +13,7 @@
     let streamStageMinimized = false;
     let pttKeyHeld = false;
     let capturingKeybind = null;
+    let globalKeys = null;
 
     function loadVoiceKeySettings() {
         try {
@@ -572,14 +573,12 @@
             pttToggle.addEventListener('change', () => {
                 voiceKeySettings.pttEnabled = pttToggle.checked;
                 saveVoiceKeySettings();
-                if (voiceKeySettings.pttEnabled) {
-                    isMicMuted = true;
-                } else if (!isDeafened) {
-                    isMicMuted = false;
-                }
+                // Bas-konuşta mikrofonu currentHardwareState kapalı tutar; ayrıca susturulursa tuş da açamaz
+                if (!isDeafened) isMicMuted = false;
                 pttKeyHeld = false;
                 window.pttKeyHeld = false;
                 applyHardwareStates();
+                if (globalKeys) globalKeys.refreshKeys();
             });
         }
         function bindCapture(btn, which) {
@@ -593,6 +592,62 @@
         bindCapture(pttKeyBtn, 'ptt');
         bindCapture(muteKeyBtn, 'mute');
         syncVoiceSettingsUI();
+    })();
+
+    function setPttHeld(held) {
+        if (pttKeyHeld === held) return;
+        pttKeyHeld = held;
+        window.pttKeyHeld = held;
+        applyHardwareStates();
+    }
+
+    function toggleMuteByKey() {
+        if (voiceKeySettings.pttEnabled || isDeafened) return;
+        isMicMuted = !isMicMuted;
+        applyHardwareStates();
+    }
+
+    // Tarayıcı odakta değilken kısayollar (yalnızca Windows; yardımcı program gerekir)
+    (function bindGlobalKeys() {
+        const block = document.getElementById('global-keys-block');
+        const toggle = document.getElementById('setting-global-keys');
+        const status = document.getElementById('global-keys-status');
+        if (!block || !toggle || !status || !/Windows NT/.test(navigator.userAgent)) return;
+        block.style.display = '';
+
+        const download = '<a href="downloads/LoncaTus.exe" download>Lonca Tuş Yardımcısı\'nı indir</a>';
+        const STATUS_HTML = {
+            off: 'Tarayıcı arka plandayken de çalışması için küçük bir yardımcı program gerekir.',
+            connecting: 'Yardımcı aranıyor… Tarayıcı izin sorarsa izin ver.',
+            missing: `Yardımcıya ulaşılamadı. ${download} ve çalıştır; açıksa tarayıcının bu site için yerel ağ iznini kontrol et.`,
+            pending: 'Windows\'ta açılan onay penceresinde Evet\'e bas.',
+            denied: 'Yardımcıda izin verilmedi. Yardımcıyı kapatıp yeniden aç, sonra bu ayarı kapatıp aç.',
+            ready: 'Bağlı: tuşlar başka uygulamadayken de çalışıyor.'
+        };
+        const showStatus = (name) => { if (STATUS_HTML[name]) status.innerHTML = STATUS_HTML[name]; };
+
+        globalKeys = createGlobalKeys({
+            getKeys: () => [...(voiceKeySettings.pttEnabled ? [voiceKeySettings.pttKey] : []), voiceKeySettings.muteKey],
+            // Sayfa odaktayken tuşları aşağıdaki keydown/keyup dinleyicileri işler
+            onDown: (code) => {
+                if (document.hasFocus() || !currentVoiceRoom) return;
+                if (voiceKeySettings.pttEnabled && code === voiceKeySettings.pttKey) {
+                    if (!isDeafened) setPttHeld(true);
+                } else if (code === voiceKeySettings.muteKey) {
+                    toggleMuteByKey();
+                }
+            },
+            onUp: (code) => { if (code === voiceKeySettings.pttKey) setPttHeld(false); },
+            onStatus: showStatus
+        });
+        toggle.checked = !!voiceKeySettings.globalKeys;
+        showStatus('off');
+        globalKeys.setEnabled(toggle.checked);
+        toggle.addEventListener('change', () => {
+            voiceKeySettings.globalKeys = toggle.checked;
+            saveVoiceKeySettings();
+            globalKeys.setEnabled(toggle.checked);
+        });
     })();
 
     function isTypingInField(el) {
@@ -612,6 +667,7 @@
             if (capturingKeybind === 'ptt') voiceKeySettings.pttKey = e.code;
             if (capturingKeybind === 'mute') voiceKeySettings.muteKey = e.code;
             saveVoiceKeySettings();
+            if (globalKeys) globalKeys.refreshKeys();
             capturingKeybind = null;
             document.querySelectorAll('.keybind-btn').forEach(b => b.classList.remove('listening'));
             syncVoiceSettingsUI();
@@ -620,32 +676,20 @@
         if (isTypingInField(document.activeElement) || e.repeat) return;
         if (voiceKeySettings.pttEnabled && e.code === voiceKeySettings.pttKey && currentVoiceRoom) {
             e.preventDefault();
-            if (isDeafened) return;
-            pttKeyHeld = true;
-            window.pttKeyHeld = true;
-            applyHardwareStates();
+            if (!isDeafened) setPttHeld(true);
             return;
         }
         if (e.code === voiceKeySettings.muteKey && currentVoiceRoom) {
             e.preventDefault();
-            if (voiceKeySettings.pttEnabled || isDeafened) return;
-            isMicMuted = !isMicMuted;
-            applyHardwareStates();
+            toggleMuteByKey();
         }
     });
     window.addEventListener('keyup', (e) => {
-        if (voiceKeySettings.pttEnabled && e.code === voiceKeySettings.pttKey) {
-            pttKeyHeld = false;
-            window.pttKeyHeld = false;
-            applyHardwareStates();
-        }
+        if (voiceKeySettings.pttEnabled && e.code === voiceKeySettings.pttKey) setPttHeld(false);
     });
     window.addEventListener('blur', () => {
-        if (pttKeyHeld) {
-            pttKeyHeld = false;
-            window.pttKeyHeld = false;
-            applyHardwareStates();
-        }
+        // Yardımcı bağlıysa bırakma haberini o verir; tuş basılıyken pencere değiştirmek konuşmayı kesmez
+        if (!(globalKeys && globalKeys.isHeld(voiceKeySettings.pttKey))) setPttHeld(false);
     });
 
     // Yayın sahnesi

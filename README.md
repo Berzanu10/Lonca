@@ -13,6 +13,8 @@ Tamamen ücretsiz altyapıyla çalışır: **Render (ücretsiz)** + **MongoDB At
 | `lib/realtime.js` | Çevrimiçi listesi, sohbet, ses odaları, WebRTC sinyalleşmesi |
 | `lib/ice.js` | TURN sunucusu bilgileri (Cloudflare / Metered / sabit) |
 | `public/voice-engine.js` | Sesli oda motoru: kişi başına tek WebRTC bağlantısı, kopunca kendini onarır |
+| `public/global-keys.js` | Tarayıcı arka plandayken kısayollar (yardımcı programla konuşur) |
+| `helper/LoncaTus.cs` | Windows tuş yardımcısı; derlenmiş hali `public/downloads/LoncaTus.exe` |
 | `public/script.js` | Arayüz |
 
 Ses doğrudan tarayıcıdan tarayıcıya akar (sunucu sesi taşımaz). İki kişi doğrudan
@@ -59,6 +61,23 @@ ve ses odaları sıfırlanır. Sunucu, `RENDER_EXTERNAL_URL` tanımlıyken 10 da
 kendi `/healthz` adresine istek atarak uyanık kalır. Ek güvence için
 <https://cron-job.org> gibi ücretsiz bir servisle `https://<senin-adresin>/healthz`
 adresine 10 dakikada bir istek atılabilir.
+
+## Oyundayken kısayollar (Windows)
+
+Tarayıcılar odakta değilken tuşları sayfaya iletmez. Bunun için profil ayarlarında
+**Tuşlar oyundayken de çalışsın** açılır, oradaki bağlantıdan `LoncaTus.exe` indirilip çalıştırılır,
+tarayıcının ve yardımcının izin soruları onaylanır. Yardımcı saatin yanında durur; sağ tık
+menüsünden "Windows ile başlat" seçilebilir.
+
+- Yalnızca atanmış en fazla iki tuşa bakar, hiçbir şeyi kaydetmez, yalnızca `localhost:47821` dinler.
+- İmzasız olduğu için Windows SmartScreen uyarabilir (Ek bilgi → Yine de çalıştır).
+- Oyun yönetici olarak çalışıyorsa yardımcı da yönetici olarak çalıştırılmalıdır.
+
+`helper/LoncaTus.cs` değişince yeniden derlemek için:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File helper/build.ps1
+```
 
 ## Yerelde çalıştırma
 

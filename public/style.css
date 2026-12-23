@@ -1998,6 +1998,12 @@ body { font-family: 'Segoe UI', Arial, sans-serif; background-color: var(--bg-co
   margin: 0;
   line-height: 1.35;
 }
+.global-keys-status {
+  margin-bottom: 10px;
+}
+.global-keys-status a {
+  color: #00a8fc;
+}
 .ptt-active #toggle-mic-btn {
   box-shadow: 0 0 0 2px #43b581;
   color: #43b581;
