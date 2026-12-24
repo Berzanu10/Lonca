@@ -13,7 +13,7 @@ Tamamen ücretsiz altyapıyla çalışır: **Render (ücretsiz)** + **MongoDB At
 | `lib/realtime.js` | Çevrimiçi listesi, sohbet, ses odaları, WebRTC sinyalleşmesi |
 | `lib/ice.js` | TURN sunucusu bilgileri (Cloudflare / Metered / sabit) |
 | `public/voice-engine.js` | Sesli oda motoru: kişi başına tek WebRTC bağlantısı, kopunca kendini onarır |
-| `public/voice-leveler.js` | Kısık gelen sesleri dinleyen tarafta yükseltir |
+| `public/voice-volume.js` | Kişi başı ses seviyesi (0-100, 50 = normal) |
 | `public/global-keys.js` | Tarayıcı arka plandayken kısayollar (yardımcı programla konuşur) |
 | `helper/LoncaTus.cs` | Windows tuş yardımcısı; derlenmiş hali `public/downloads/LoncaTus.exe` |
 | `public/script.js` | Arayüz |

@@ -653,7 +653,9 @@
     function isTypingInField(el) {
         if (!el) return false;
         const tag = (el.tagName || '').toLowerCase();
-        return tag === 'input' || tag === 'textarea' || el.isContentEditable;
+        // Çubuk ve onay kutusunda yazı yazılmaz; ayardan sonra kısayollar çalışmaya devam etsin
+        if (tag === 'input') return !['range', 'checkbox'].includes(el.type);
+        return tag === 'textarea' || el.isContentEditable;
     }
 
     window.addEventListener('keydown', (e) => {

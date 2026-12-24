@@ -2055,3 +2055,23 @@ body { font-family: 'Segoe UI', Arial, sans-serif; background-color: var(--bg-co
   border-radius: 4px;
   padding: 4px 6px;
 }
+
+/* Kişi başı ses seviyesi */
+.voice-volume-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  color: #b9bbbe;
+  font-size: 0.7rem;
+}
+.voice-volume-number {
+  width: 48px;
+  padding: 2px 4px;
+  background: #1e1f22;
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  font-size: 0.75rem;
+  text-align: center;
+}
