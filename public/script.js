@@ -96,7 +96,7 @@ const AUDIO_SETTINGS_KEY = 'loncaAudioSettings';
 function loadAudioSettings() {
     // Otomatik kazanç kapalı başlar: Chrome'un AGC'si Windows'ta sistemin
     // mikrofon seviyesini kendisi düşürüp konuşanın sesini kısabiliyor.
-    const defaults = { echoCancellation: true, noiseSuppression: true, autoGainControl: false, deviceId: '', v: 2 };
+    const defaults = { echoCancellation: true, noiseSuppression: true, autoGainControl: false, levelRemote: true, deviceId: '', v: 2 };
     try {
         const raw = localStorage.getItem(AUDIO_SETTINGS_KEY);
         if (raw) {
@@ -251,6 +251,15 @@ function bindAudioSettingsUI() {
             applyAudioSettingsLive();
         });
     });
+    const levelToggle = document.getElementById('setting-level-remote');
+    if (levelToggle) {
+        levelToggle.checked = !!audioSettings.levelRemote;
+        levelToggle.addEventListener('change', () => {
+            audioSettings.levelRemote = levelToggle.checked;
+            saveAudioSettings();
+            voiceLeveler.syncAll();
+        });
+    }
     const select = document.getElementById('setting-mic-device');
     if (select) {
         select.addEventListener('change', () => {
@@ -2166,7 +2175,7 @@ function applyHardwareStates() {
     if (localAudioStream) {
         localAudioStream.getAudioTracks().forEach(track => { track.enabled = state.mic; });
     }
-    audioContainer.querySelectorAll('audio').forEach(aud => { aud.muted = isDeafened; });
+    voiceLeveler.syncAll();
     if (screenAudioMutedByDeafen()) { /* yayın sesi de sağırlıkta kısılır */ }
 
     if (!currentVoiceRoom) return;
@@ -2268,10 +2277,7 @@ function finishLocalVoiceTeardown() {
     voiceConnectionInfo.style.display = 'none';
     currentVoiceRoom = null;
     knownVoiceMembers = new Map();
-    audioContainer.querySelectorAll('audio').forEach(ad => {
-        try { ad.pause(); ad.srcObject = null; } catch (e) {}
-        ad.remove();
-    });
+    audioContainer.querySelectorAll('audio').forEach(ad => removeRemoteAudio(ad.id.replace('audio-', '')));
     const stageVideo = document.getElementById('stream-stage-video');
     if (stageVideo) stageVideo.srcObject = null;
     const stage = document.getElementById('stream-stage');
@@ -2501,8 +2507,7 @@ function renderVoiceRoomList(ul, r, roomData) {
                 const val = parseFloat(ev.target.value);
                 userAudioVolumes[id] = val;
                 saveUserVolumes();
-                const au = document.getElementById('audio-' + id);
-                if (au) au.volume = val;
+                voiceLeveler.sync(id);
             };
             volDiv.appendChild(lbl); volDiv.appendChild(range); li.appendChild(volDiv);
             mainDiv.onclick = () => { volDiv.style.display = (volDiv.style.display === 'none') ? 'block' : 'none'; };
@@ -2524,6 +2529,11 @@ function savedPeerVolume(userId) {
     return (userAudioVolumes[userId] !== undefined) ? userAudioVolumes[userId] : 1.0;
 }
 
+const voiceLeveler = createVoiceLeveler({
+    getContext: () => { initAudioContext(); return audioContext; },
+    getState: (userId) => ({ volume: savedPeerVolume(userId), deafened: isDeafened, enabled: audioSettings.levelRemote })
+});
+
 function playRemoteAudio(stream, userId) {
     if (!stream) return;
     let ad = document.getElementById('audio-' + userId);
@@ -2534,10 +2544,9 @@ function playRemoteAudio(stream, userId) {
         ad.playsInline = true;
         audioContainer.appendChild(ad);
     }
-    ad.volume = savedPeerVolume(userId);
-    ad.muted = isDeafened;
     if (ad.srcObject !== stream) {
         ad.srcObject = stream;
+        voiceLeveler.attach(userId, stream, ad);
         stopMonitor(userId);
         monitorSpeech(stream, userId);
     }
@@ -2551,6 +2560,7 @@ function playRemoteAudio(stream, userId) {
 }
 
 function removeRemoteAudio(userId) {
+    voiceLeveler.detach(userId);
     const ad = document.getElementById('audio-' + userId);
     if (ad) {
         try { ad.pause(); ad.srcObject = null; } catch (e) {}
